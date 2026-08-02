@@ -61,8 +61,8 @@ class TrainConfig:
     max_tokens: int = 256
     temperature: float = 1.0
     top_p: float = 1.0
-    lr: float = 2e-5
-    kl_beta: float = 0.01
+    lr: float = 1e-5  # >=2e-5 destabilized 0.6B in smoke tuning; scale-20 LoRA amplifies steps
+    kl_beta: float = 0.04
     clip_eps: float = 0.2
     seed: int = 0
     grad_microbatch: int = 4  # sequences per gradient forward; bounds logits memory
@@ -144,6 +144,7 @@ def make_loss_fn(cfg: TrainConfig):
 
 
 def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id: int):
+    import mlx.optimizers as optim
     from mlx.utils import tree_map
 
     total_grads, n_micro = None, 0
@@ -167,6 +168,7 @@ def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id
             kl_sum += kl.item()
             n_micro += 1
     total_grads = tree_map(lambda x: x / n_micro, total_grads)
+    total_grads, _ = optim.clip_grad_norm(total_grads, max_norm=1.0)
     optimizer.update(model, total_grads)
     mx.eval(model.trainable_parameters(), optimizer.state)
     return {"loss": loss_sum / n_micro, "kl": kl_sum / n_micro}
