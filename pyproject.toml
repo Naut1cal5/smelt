@@ -7,6 +7,7 @@ dependencies = ["mlx>=0.32", "mlx-lm>=0.31"]
 
 [project.optional-dependencies]
 plot = ["matplotlib>=3.9"]
+hub = ["verifiers>=0.1"]
 
 [project.scripts]
 smelt = "smelt.cli:main"
