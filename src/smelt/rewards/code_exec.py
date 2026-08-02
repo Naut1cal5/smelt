@@ -36,7 +36,7 @@ def _set_limits():
         pass  # macOS enforces these loosely; the wall timeout is the real backstop
 
 
-def _run_one(workdir: str, test: str, timeout_s: float) -> bool:
+def _run_one(workdir: str, test: str, timeout_s: float) -> tuple[bool, str]:
     marker = "FORGE_OK_" + secrets.token_hex(8)
     # -I drops cwd from sys.path; re-add the workdir explicitly so `solution` imports.
     # globals().update instead of `import *`: MBPP solutions use underscore names (_sum)
@@ -59,15 +59,24 @@ def _run_one(workdir: str, test: str, timeout_s: float) -> bool:
             check=False,  # nonzero exit = failed test, scored not raised
         )
     except subprocess.TimeoutExpired:
-        return False
-    return proc.returncode == 0 and proc.stdout.strip().splitlines()[-1:] == [marker]
+        return False, f"timeout after {timeout_s}s"
+    if proc.returncode == 0 and proc.stdout.strip().splitlines()[-1:] == [marker]:
+        return True, ""
+    if proc.returncode == 0:
+        return False, "no success marker (early exit?)"
+    return False, proc.stderr[-800:]
+
+
+def run_tests(code: str, tests: list[str], timeout_s: float = 5.0) -> list[tuple[bool, str]]:
+    """Run each test against `code` in its own sandboxed subprocess: (passed, detail)."""
+    with tempfile.TemporaryDirectory() as td:
+        Path(td, "solution.py").write_text(code)
+        return [_run_one(td, t, timeout_s) for t in tests]
 
 
 def make_code_reward(tests: list[str], timeout_s: float = 5.0):
     def reward(prompt: str, completion: str) -> float:
-        with tempfile.TemporaryDirectory() as td:
-            Path(td, "solution.py").write_text(extract_code(completion))
-            passed = sum(_run_one(td, t, timeout_s) for t in tests)
-            return passed / max(len(tests), 1)
+        results = run_tests(extract_code(completion), tests, timeout_s)
+        return sum(ok for ok, _ in results) / max(len(tests), 1)
 
     return reward
