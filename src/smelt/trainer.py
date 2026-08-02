@@ -37,8 +37,8 @@ def completion_mask(prompt_lens: list[int], seq_lens: list[int], width: int) -> 
 
 
 def grpo_loss(new_logp, old_logp, ref_logp, advantages, mask, clip_eps: float, kl_beta: float):
-    """Token-mean clipped PG + k3 KL to reference. logp/mask: [B, T]; advantages: [B]."""
-    adv = advantages[:, None]
+    """Token-mean clipped PG + k3 KL to reference. logp/mask/advantages: [B, T]."""
+    adv = advantages  # per-token; constant rows reproduce the v0.1 broadcast
     ratio = mx.exp(new_logp - old_logp)
     pg = -mx.minimum(ratio * adv, mx.clip(ratio, 1 - clip_eps, 1 + clip_eps) * adv)
     kl = mx.exp(ref_logp - new_logp) - (ref_logp - new_logp) - 1

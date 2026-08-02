@@ -44,7 +44,7 @@ def test_completion_mask_golden():
 def test_grpo_loss_ratio_one_reduces_to_pg():
     lp = mx.array([[math.log(0.5), math.log(0.5)]])
     loss, kl = grpo_loss(
-        lp, lp, lp, mx.array([2.0]), mx.array([[1.0, 1.0]]), clip_eps=0.2, kl_beta=0.0
+        lp, lp, lp, mx.array([[2.0, 2.0]]), mx.array([[1.0, 1.0]]), clip_eps=0.2, kl_beta=0.0
     )
     assert abs(loss.item() - (-2.0)) < 1e-5
     assert abs(kl.item()) < 1e-6
@@ -52,15 +52,15 @@ def test_grpo_loss_ratio_one_reduces_to_pg():
 
 def test_grpo_loss_clip_binds():
     new, old, mask = mx.array([[math.log(2.0)]]), mx.array([[0.0]]), mx.array([[1.0]])
-    loss, _ = grpo_loss(new, old, new, mx.array([1.0]), mask, clip_eps=0.2, kl_beta=0.0)
+    loss, _ = grpo_loss(new, old, new, mx.array([[1.0]]), mask, clip_eps=0.2, kl_beta=0.0)
     assert abs(loss.item() - (-1.2)) < 1e-5  # min(2*1, 1.2*1)
-    loss, _ = grpo_loss(new, old, new, mx.array([-1.0]), mask, clip_eps=0.2, kl_beta=0.0)
+    loss, _ = grpo_loss(new, old, new, mx.array([[-1.0]]), mask, clip_eps=0.2, kl_beta=0.0)
     assert abs(loss.item() - 2.0) < 1e-5  # min(-2, -1.2) -> pessimistic
 
 
 def test_grpo_loss_kl_k3():
     new, ref, mask = mx.array([[0.0]]), mx.array([[math.log(2.0)]]), mx.array([[1.0]])
-    _, kl = grpo_loss(new, new, ref, mx.array([0.0]), mask, clip_eps=0.2, kl_beta=1.0)
+    _, kl = grpo_loss(new, new, ref, mx.array([[0.0]]), mask, clip_eps=0.2, kl_beta=1.0)
     d = math.log(2.0)
     assert abs(kl.item() - (math.exp(d) - d - 1)) < 1e-5
 
@@ -68,5 +68,26 @@ def test_grpo_loss_kl_k3():
 def test_grpo_loss_padding_ignored():
     new = mx.array([[0.0, 99.0]])
     mask = mx.array([[1.0, 0.0]])
-    loss, _ = grpo_loss(new, new, new, mx.array([1.0]), mask, clip_eps=0.2, kl_beta=0.0)
+    loss, _ = grpo_loss(new, new, new, mx.array([[1.0, 1.0]]), mask, clip_eps=0.2, kl_beta=0.0)
     assert abs(loss.item() - (-1.0)) < 1e-5
+
+
+def test_grpo_loss_per_token_advantages_differ_across_positions():
+    new_lp = mx.array([[-1.0, -1.0]])
+    old_lp = mx.array([[-1.0, -1.0]])
+    ref_lp = mx.array([[-1.0, -1.0]])
+    mask = mx.array([[1.0, 1.0]])
+    loss_a, _ = grpo_loss(new_lp, old_lp, ref_lp, mx.array([[1.0, 0.0]]), mask, 0.2, 0.0)
+    loss_b, _ = grpo_loss(new_lp, old_lp, ref_lp, mx.array([[0.0, 1.0]]), mask, 0.2, 0.0)
+    loss_c, _ = grpo_loss(new_lp, old_lp, ref_lp, mx.array([[0.5, 0.5]]), mask, 0.2, 0.0)
+    assert abs(loss_a.item() - loss_b.item()) < 1e-6  # symmetric positions
+    assert abs((loss_a.item() + loss_b.item()) / 2 - loss_c.item()) < 1e-6
+
+
+def test_grpo_loss_batch2_rows_stay_independent():
+    # [:, None] on a [B,T] adv silently cross-multiplies rows; this pins the fix
+    lp = mx.array([[-1.0, -1.0], [-1.0, -1.0]])
+    mask = mx.array([[1.0, 1.0], [1.0, 1.0]])
+    adv = mx.array([[1.0, 1.0], [3.0, 3.0]])
+    loss, _ = grpo_loss(lp, lp, lp, adv, mask, clip_eps=0.2, kl_beta=0.0)
+    assert abs(loss.item() - (-2.0)) < 1e-5  # (-1*2 + -3*2) / 4 masked positions
