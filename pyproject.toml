@@ -27,3 +27,6 @@ src = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# pythonpath instead of relying on the editable .pth: this Desktop is iCloud-managed and
+# fileproviderd re-applies UF_HIDDEN to .venv contents, which makes Python skip .pth files.
+pythonpath = ["src"]

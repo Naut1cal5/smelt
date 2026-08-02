@@ -46,6 +46,7 @@ def _run_one(workdir: str, test: str, timeout_s: float) -> bool:
             timeout=timeout_s,
             preexec_fn=_set_limits,
             env={},
+            check=False,  # nonzero exit = failed test, scored not raised
         )
     except subprocess.TimeoutExpired:
         return False
