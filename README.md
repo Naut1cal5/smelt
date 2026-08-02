@@ -1,83 +1,275 @@
 # smelt
 
-**Multi-turn, environment-in-the-loop agentic RL post-training for MLX / Apple Silicon.**
-The verl for Mac: plug a tool-use environment into a GRPO loop and specialize a 1.5–4B
-model overnight on a consumer MacBook. The trained artifact is a LoRA adapter that makes a
-small local model genuinely good at one narrow agentic domain.
+**Environment-in-the-loop RL post-training for MLX / Apple Silicon.**
+smelt runs GRPO reinforcement learning against verifiable rewards and pluggable task
+environments to specialize small local models (0.6B–4B) on a consumer MacBook, overnight,
+in ≤16GB of unified memory. The trained artifact is a LoRA adapter. No CUDA, no Docker,
+no cloud — `uv sync` and a Mac is the entire stack.
 
-## The gap
+This README documents **v0.1 (milestones M0+M1) — what is implemented and measured today**.
+The design spec with the full roadmap is at
+[docs/superpowers/specs/2026-08-02-forge-mlx-design.md](docs/superpowers/specs/2026-08-02-forge-mlx-design.md).
 
-- [mlx-lm-lora](https://github.com/Goekdeniz-Guelmez/mlx-lm-lora) has 12 RL algorithms, but its RL is dataset-in, single-turn, static-reward — no environments, no tool-call rollouts, no multi-turn credit assignment.
-- Every real agentic-RL trainer (verl, prime-rl, AgentRL) is CUDA/vLLM-only.
-- Apple hasn't merged even single-turn GRPO into mlx-lm.
+## Why this exists
 
-## The thesis
+- [mlx-lm-lora](https://github.com/Goekdeniz-Guelmez/mlx-lm-lora) brings RL algorithms to MLX,
+  but its RL is dataset-in/single-turn/static-reward — no environments, no held-out eval loop.
+- Every production agentic-RL trainer (verl, prime-rl, AgentRL) is CUDA/vLLM-only.
+- Apple has not merged even single-turn GRPO into mlx-lm.
 
-**The 24GB constraint is the product.** On unified memory, the rollout engine, the trainer's
-frozen base, and the GRPO reference model share **one** copy of the 4-bit weights:
+The niche smelt fills: RL post-training that treats **unified memory as an architectural
+advantage** rather than a constraint to work around.
 
-- rollout policy = base + LoRA (live)
-- reference model = base + LoRA (scale 0) — a *free* reference, no second weight copy
-- CUDA RL infra burns enormous engineering on weight resharding between learner and rollout
-  workers; on Apple Silicon the problem dissolves.
+## The core claim: three models, one weight buffer
 
-Overnight specialization on consumer hardware, not SOTA-chasing.
+A GRPO trainer needs three copies of the policy in play per step:
 
-## Hardware envelope (M4 Pro, 24GB)
+1. the **rollout policy** that samples completions,
+2. the **trainable policy** that gets gradients,
+3. the frozen **reference policy** for the KL penalty.
 
-| Tier | Model | Measured peak (RL step) | Role |
-|---|---|---|---|
-| smoke | Qwen3-0.6B 4-bit | 1.6 GB | CI gate, fast iteration |
-| **dev** | **Qwen3-1.7B 4-bit** | 1.8 GB | daily development, `--polite` runs |
-| **flagship** | **Qwen3-4B 4-bit** | budget < 16 GB | published overnight benchmarks |
-| — | > 4B | — | not supported for RL in v0.1 |
+On CUDA clusters these are separate processes with separate weight shards and an
+engineering-heavy resharding path between learner and rollout workers. On Apple Silicon,
+smelt holds **one 4-bit quantized base** (frozen) plus fp16 LoRA deltas, and derives all
+three roles from it:
 
-## Quickstart
+- rollout policy = base + LoRA (live weights, sampled with mlx-lm)
+- trainable policy = the same modules; gradients flow only into LoRA params
+- reference policy = the same weights with every `LoRALinear.scale` set to `0.0`
+  (a context manager toggles scales for the reference forward pass — a *free* reference
+  model, zero extra memory, exact by construction)
 
-```bash
-uv sync
-uv run smelt smoke                  # 20 GRPO steps on 0.6B, <1 min, asserts reward slope > 0
-uv run smelt train --reward gsm8k --model qwen3-1.7b --steps 300 --run-name overnight-1.7b
-uv run smelt train --reward gsm8k --polite   # daytime: 8GB cap, smaller batches
-uv run smelt bench --model qwen3-1.7b        # honest tokens/s, step time, peak memory
-uv run smelt train --reward code --model qwen3-1.7b --max-tokens 512   # MBPP code-exec env
-uv run smelt eval --env code --model qwen3-1.7b --adapter runs/<name>  # held-out greedy eval
+Rollout generation, the training forward/backward, and the reference forward all read the
+same buffer in unified memory. There is no weight synchronization step anywhere in the
+codebase — it cannot drift, because there is nothing to synchronize.
+
+## What one GRPO step does (exactly)
+
+```
+sample B prompts ──► for each: generate G completions (shared prefix KV cache)
+        │                         │  gen-time logprobs of each sampled token
+        ▼                         ▼
+   reward fn per completion ──► group-normalize: A_i = (r_i − mean_g) / (std_g + 1e-4)
+        │
+        ▼
+   for each microbatch of sequences:
+       ref_logp  = forward with LoRA scale 0          (no grad)
+       new_logp  = forward with LoRA live             (grad)
+       ratio ρ_t = exp(new_logp_t − old_logp_t)       (old = gen-time logprobs)
+       L = Σ_t mask_t · [ −min(ρ_t·A, clip(ρ_t, 1−ε, 1+ε)·A) + β·k3_t ] / Σ_t mask_t
+       k3_t = exp(ref_t − new_t) − (ref_t − new_t) − 1     (Schulman k3 KL estimator)
+        │
+        ▼
+   accumulate grads across microbatches → mean → clip global norm to 1.0
+   → Adam update on LoRA params only → log {reward, KL, tok/s, peak_mem}
 ```
 
-Models download to `~/.cache/huggingface` (never into this repo). Runs log to
-`runs/<name>/log.jsonl` — append-only JSONL, no cloud anything.
+Implementation notes that matter:
 
-## What works today (v0.1 / M0)
+- **Token-mean loss** over completion tokens only. `completion_mask` selects target
+  positions `p ∈ [prompt_len−1, seq_len−1)` over `tokens[:, 1:]`; prompt and padding
+  contribute nothing. Sequences are padded with `eos` to the batch max.
+- **PPO-style clipping** with `clip_eps = 0.2` (default), advantages broadcast per
+  sequence. Advantage normalization is **per group** (the G completions of one prompt),
+  never across groups.
+- **Old logprobs are generation-time logprobs** of the sampled tokens under the model's
+  untempered distribution, captured during streaming generation — no separate
+  "recompute old policy" forward pass.
+- **fp32 log-softmax** in `sequence_logprobs` (logits cast up before `logsumexp`) for a
+  numerically stable KL at 4-bit.
+- **Microbatched gradient accumulation** (`grad_microbatch = 4` sequences per forward)
+  bounds the `[B·G, T, vocab]` logits tensor — the actual memory ceiling at small scale.
+- Gradient checkpointing via mlx-lm's tuner utility; optimizer state exists only for
+  LoRA params (rank 8, scale 20, last 16 layers by default).
 
-- Single-turn GRPO on QLoRA (4-bit frozen base + LoRA), group-relative advantages,
-  PPO-style clip, KL(k3) to the free reference model, gradient checkpointing, grad clipping.
-- Rollout engine with shared prompt-prefix KV cache across each group.
-- Verifiable rewards: format, GSM8K exact-match, sandboxed code execution — every reward is
-  a pure function with adversarial (reward-hacking) unit tests.
-- Memory envelope: `--polite` preset, peak tracking per step, OOM halve-and-retry-once.
-- Checkpoint/resume, seed-fixed determinism, config hashing.
-- [benchmarks/](benchmarks/README.md) with honest measured numbers.
+Defaults were tuned empirically on the smoke tier and are recorded in code:
+`lr = 1e-5` (≥2e-5 with scale-20 LoRA collapses Qwen3-0.6B — KL explodes, reward → 0),
+`kl_beta = 0.04`, grad-norm clip 1.0, and rollout temperature ≥1.2 on easy prompts —
+below that, all G completions of a group are near-identical, the group std → 0, and the
+advantage signal vanishes.
+
+## Rollout engine: one prefill per group
+
+`RolloutEngine.rollout_group` exploits that all G completions share a prompt:
+
+1. Encode the prompt once via the tokenizer's chat template
+   (`add_generation_prompt=True`, `enable_thinking=False` where supported).
+2. Prefill the KV cache on rollout 0.
+3. For rollouts 1..G−1, **rewind the cache** to `prompt_len − 1` (`trim_prompt_cache`)
+   and re-feed only the final prompt token — no re-prefill, no cache copy.
+
+Each `Trajectory` records `{tokens, gen-time logprobs, decoded text, reward}`. A reward
+function that throws fails **that trajectory** (reward 0.0, traceback logged); it can
+never kill a run.
 
 ## Environments (M1)
 
-- `Env` protocol in `src/smelt/envs/`: `reset(seed) -> obs`, `step(action) -> (obs, reward, done)`.
-  Single-turn envs train through the existing GRPO pipeline (`--reward code`); multi-turn
-  rollouts with observation masking land in M2.
-- **Code-exec env**: MBPP problems, sandboxed per-test execution, honest train/test split
-  (task_id 601–974 train / 11–510 held out for `smelt eval`).
-- **Environments Hub adapter**: any verifiers-style env trains via `--reward hub:<env-id>`
-  (`uv pip install 'smelt[hub]'`, then install the env package; verified against verifiers 0.2.1).
-- `smelt eval --env code --adapter runs/<name>`: greedy decode on the held-out split — the
-  specialization number that training reward curves can't give you.
+The `Env` protocol (`src/smelt/envs/`):
 
-Honest constraints: rollouts dominate wall-clock (runs are overnight-scale by design);
-the code sandbox is process-level isolation, not a jail; 0.6B collapses if you train it
-hot (the defaults exist for a reason — see smoke tuning notes in `src/smelt/cli.py`).
+```python
+class Env(Protocol):
+    def reset(self, seed: int) -> str: ...                     # initial observation (the prompt)
+    def step(self, action: str) -> tuple[str, float, bool]: ...# (observation, reward, done)
+```
 
-## Roadmap
+The contract that makes this work with GRPO: **`reset(seed)` is deterministic in the
+seed** — the same seed replays the same episode. `as_examples(env, n, seed)` bridges any
+single-turn env into the trainer's `(prompt, reward_fn)` example format: example *i* is
+built from episode seed `seed·100003 + i`, and its reward closure re-`reset`s the env to
+that seed before `step(completion)`. The G rollouts of a group and their scoring all land
+on the same episode with no env cloning and no state carried between calls. Multi-turn
+episodes (`done=False`) raise — loudly, per-trajectory — until M2's native multi-turn
+rollouts land.
 
-~~M1 `Env` protocol + Environments-Hub adapter~~ done · M2 true multi-turn tool rollouts ·
-M3 async rollouts + zero-copy technical report · M4 hack-resistant reward library ·
-M5 recipes + specialist zoo · M6 distributed rollouts over Thunderbolt.
+Envs plug into the existing task namespace, so training needs no new machinery:
 
-Design spec: [docs/superpowers/specs/2026-08-02-forge-mlx-design.md](docs/superpowers/specs/2026-08-02-forge-mlx-design.md)
+```bash
+uv run smelt train --reward code --model qwen3-1.7b --max-tokens 512     # MBPP env
+uv run smelt train --reward hub:<env-id> ...                             # Environments Hub
+```
+
+### CodeEnv — sandboxed MBPP code execution
+
+- Data: google-research `mbpp.jsonl` (974 problems), fetched with stdlib urllib, cached at
+  `~/.cache/smelt/mbpp/`. **Split convention honored:** `task_id` 601–974 = train (374
+  problems), 11–510 = held-out test (500 problems). Training and eval cannot leak.
+- Observation: problem statement + the first test case (so the model sees the expected
+  function signature) + an instruction to answer in a ` ```python ` block.
+- Reward: **fraction of the problem's asserts that pass**, each executed in its own
+  sandboxed subprocess (partial credit; `test_setup_code` prepended when present).
+
+### HubEnv — Prime Intellect Environments Hub adapter
+
+Adapts any [verifiers](https://github.com/willccbb/verifiers)-style environment
+(2,500+ community envs) into the `Env` protocol. Verified against **verifiers 0.2.1**,
+whose actual scoring API is `await rubric.score_rollout(state)` mutating
+`state["reward"]`: the adapter builds a plain state dict
+`{prompt, completion, answer, info, trajectory}` (completion as chat messages or a raw
+string, matching the env's `message_type`) and reads the weighted reward back.
+`verifiers` is an **optional extra** (`uv pip install 'smelt[hub]'`), imported lazily
+only when a `hub:` task is requested — the core has zero heavyweight dependencies.
+
+### Held-out evaluation
+
+```bash
+uv run smelt eval --env code --model qwen3-1.7b --adapter runs/<name> --episodes 50
+```
+
+Greedy decode (temperature 0, group size 1) over the **test split**, optional LoRA
+adapter loaded over the base, per-episode rewards + JSON summary. This is the
+specialization number a training reward curve cannot give you — the motivating lesson
+from v0.1's overnight run (below).
+
+## Reward layer: verifiable and hack-resistant
+
+Every reward is a pure function `(prompt, completion) -> float ∈ [0, 1]` with unit tests
+including **adversarial cases** — the reward-hacking tests are the test suite:
+
+- **`format`** — 4×0.25 partial credit: has `<answer>`, has `</answer>`, exactly one
+  non-empty block, ≤10 chars of trailing text. Smoke-tier signal.
+- **`gsm8k`** — `0.9·exact_match + 0.1·format`. Gold answers from the raw
+  openai/grade-school-math JSONL; numeric normalization strips commas/`$`/`%` and
+  canonicalizes `42.0 → 42`. The exact-match answer is the *last* `<answer>` block, so
+  prompt-injection of the gold string into earlier text doesn't score.
+- **`code` sandbox** (`make_code_reward`) — per-test isolation:
+  - solution extracted from the completion's fenced blocks, preferring the last block
+    that *defines* something (`def`/`class`) — models love to append a separate
+    "example usage" fence, which must not shadow the solution;
+  - each assert runs in its own `python -I` subprocess (isolated mode: no cwd on
+    `sys.path`, no user site), `env={}`, in a throwaway tempdir;
+  - rlimits: 5s CPU, 512MB address space, 64 procs (best-effort on macOS) + a hard wall
+    timeout backstop;
+  - pass = exit 0 **and** the last stdout line equals a per-run random nonce
+    (`FORGE_OK_<16 hex>`). Printing "all tests passed" scores 0 (unknown nonce);
+    `os._exit(0)` at import scores 0 (nonce never printed); infinite loops time out.
+
+  Ceiling stated honestly: this is process-level isolation, not a jail — no
+  filesystem/network namespace (the upgrade path is a macOS `sandbox-exec` profile).
+
+## Memory envelope
+
+- `mx.set_memory_limit` enforced per run (16GB default, 6GB smoke, 8GB `--polite`);
+  per-step peak reported from `mx.get_peak_memory`.
+- OOM policy — **never silently degrade**: on a Metal allocation failure, clear the MLX
+  cache, halve the rollout group size (floor 2, announced on the console), retry once;
+  a second OOM aborts with an actionable sizing hint.
+- `--polite` preset for daytime use: 8GB cap, group ≤ 4, batch 1, microbatch 2.
+
+## Reproducibility & logging
+
+- Per-step seeding: `mx.random.seed(seed·100003 + step)`; prompt sampling from
+  `random.Random(seed + step)`. Same config + seed ⇒ same run.
+- `runs/<name>/config.json` stores the full config + a sha256 config hash;
+  `runs/<name>/log.jsonl` is append-only, one JSON object per step:
+  `{step, ts, reward_mean, reward_std, loss, kl, tokens_per_s, step_s, peak_gb, group}`.
+  No cloud logging of any kind; plots are generated from the JSONL by `benchmarks/plot.py`.
+- Checkpoint every 25 steps (LoRA adapter + optimizer state + step counter as
+  safetensors/JSON); `--resume runs/<name>` continues a run.
+
+## Measured numbers (M4 Pro, 24GB — reproduced by `benchmarks/`)
+
+| What | Result |
+|---|---|
+| `smelt smoke` (0.6B, 20 GRPO steps, format reward) | reward slope **+0.0118**, peak **1.65GB**, **~30s** |
+| Overnight 1.7B GSM8K, 300 steps, group 8, seed 0 | 3.2h, peak **6.78GB**, ~74 tok/s rollout |
+| ...its honest finding | reward 0.705 → 0.727, slope ≈ 0: Qwen3-1.7B already solves ~70% of GSM8K zero-shot — easy static datasets give GRPO nothing to learn. **This is why M1 built environments + held-out eval.** |
+| `smelt bench` 4B flagship tier | 18.5 tok/s rollout, peak 3.05GB |
+| 0.6B greedy on held-out MBPP (post-M1 baseline) | 0.44 mean reward (small-n sanity, 3 episodes) |
+
+Full protocol and scorecards: [benchmarks/README.md](benchmarks/README.md).
+
+## Hardware envelope
+
+| Tier | Model (4-bit) | Measured RL-step peak | Role |
+|---|---|---|---|
+| smoke | Qwen3-0.6B | 1.6 GB | CI gate, fast iteration |
+| **dev** | **Qwen3-1.7B** | 1.8–6.8 GB | daily development, `--polite` runs |
+| **flagship** | **Qwen3-4B** | 3.1 GB bench, <16 GB budget | published overnight benchmarks |
+| — | >4B | — | not supported for RL in v0.1 |
+
+Any HF model id also passes through (`--model mlx-community/...`); the tier names are
+pinned defaults. Models download to `~/.cache/huggingface`, never into the repo.
+
+## Install & CLI
+
+```bash
+uv sync                          # Python 3.11+, deps: mlx ≥0.32, mlx-lm ≥0.31 (that's it)
+uv run smelt smoke               # the CI gate: asserts reward slope > 0, peak < 6GB, < 5 min
+uv run smelt train --reward gsm8k --model qwen3-1.7b --steps 300 --run-name overnight
+uv run smelt train --reward code --model qwen3-1.7b --max-tokens 512 --polite
+uv run smelt eval  --env code --model qwen3-1.7b --adapter runs/overnight
+uv run smelt bench --model qwen3-4b   # tokens/s, step wall-clock, peak memory — honest
+```
+
+Key train flags: `--group` (G completions/prompt, default 4) · `--batch` (prompts/step,
+default 2) · `--max-tokens` · `--temperature` · `--lr` · `--kl-beta` · `--seed` ·
+`--resume` · `--polite`. Tasks: `format | gsm8k | code | hub:<env-id>`.
+
+## Tests
+
+```bash
+uv run pytest        # 55 tests, seconds, no model downloads
+```
+
+Covered: GRPO math against hand-computed tensors (advantages, masking, clipped loss),
+reward functions incl. the adversarial sandbox cases, env protocol replay semantics,
+MBPP split hygiene, hub adapter against a verifiers-0.2.1-shaped fake, OOM retry policy,
+JSONL round-trip. The sandbox tests execute real subprocesses.
+
+## Honest limitations of v0.1
+
+- **Single-turn only.** The env protocol expresses multi-turn, but training rejects it
+  until M2 lands observation-token masking and per-turn credit assignment.
+- Rollout generation dominates wall-clock (synchronous engine); runs are
+  overnight-scale by design. Async rollouts are M3.
+- The code sandbox is process isolation, not a security boundary.
+- Small models need care: token budgets that truncate mid-code-block score an honest 0
+  (use `--max-tokens 512` for MBPP), and low sampling temperature on easy prompts
+  collapses the group advantage. The defaults encode what we measured, not what we hoped.
+
+## Roadmap (abridged)
+
+M2 multi-turn tool rollouts → M3 async rollouts + zero-copy technical report →
+M4 hack-resistant reward library → M5 specialist recipes/zoo → M6 distributed rollouts
+over Thunderbolt. Details and rationale: the
+[design spec](docs/superpowers/specs/2026-08-02-forge-mlx-design.md).
