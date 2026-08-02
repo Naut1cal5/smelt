@@ -49,3 +49,16 @@ def test_multi_turn_env_rejected():
 def test_make_env_unknown():
     with pytest.raises(ValueError, match="unknown env"):
         make_env("nope")
+
+
+def test_get_task_code_returns_callable():
+    from smelt.rewards import get_task
+
+    assert callable(get_task("code"))  # building examples (network) not exercised here
+
+
+def test_get_task_unknown_lists_env_tasks():
+    from smelt.rewards import get_task
+
+    with pytest.raises(ValueError, match="hub:"):
+        get_task("nope")

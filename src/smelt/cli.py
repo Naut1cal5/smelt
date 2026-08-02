@@ -3,11 +3,14 @@
 import argparse
 import json
 import time
+from pathlib import Path
 
 
 def _add_train_flags(p):
     p.add_argument("--model", default="qwen3-1.7b")
-    p.add_argument("--reward", dest="task", default="gsm8k", choices=["format", "gsm8k"])
+    p.add_argument(
+        "--reward", dest="task", default="gsm8k", help="format | gsm8k | code | hub:<env-id>"
+    )
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--group", type=int, default=4)
     p.add_argument("--batch", type=int, default=2)
@@ -115,6 +118,40 @@ def run_bench(args) -> int:
     return 0
 
 
+def run_eval(args) -> int:
+    import mlx.core as mx
+    from mlx.utils import tree_unflatten
+
+    from smelt.envs import as_examples, make_env
+    from smelt.rollout import RolloutEngine
+    from smelt.trainer import TrainConfig, load_model
+
+    model, tokenizer = load_model(TrainConfig(model=args.model))
+    if args.adapter:
+        adapter = Path(args.adapter) / "adapter.safetensors"
+        model.update(tree_unflatten(list(mx.load(str(adapter)).items())))
+    engine = RolloutEngine(model, tokenizer, max_tokens=args.max_tokens, temperature=0.0)
+    examples = as_examples(make_env(args.env, split="test"), args.episodes, seed=args.seed)
+    rewards = []
+    for i, (prompt, reward_fn) in enumerate(examples):
+        r = engine.rollout_group(prompt, reward_fn, group_size=1).trajectories[0].reward
+        rewards.append(r)
+        print(f"episode {i + 1}/{len(examples)}  reward={r:.3f}")
+    print(
+        json.dumps(
+            {
+                "env": args.env,
+                "model": args.model,
+                "adapter": args.adapter,
+                "episodes": len(rewards),
+                "reward_mean": sum(rewards) / max(len(rewards), 1),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         prog="smelt", description="Agentic RL post-training on Apple Silicon"
@@ -127,6 +164,13 @@ def main(argv=None) -> int:
     b.add_argument("--steps", type=int, default=5)
     b.add_argument("--group", type=int, default=4)
     b.add_argument("--max-tokens", type=int, default=256)
+    e = sub.add_parser("eval", help="held-out env eval: greedy decode, mean reward")
+    e.add_argument("--env", required=True, help="code | hub:<env-id>")
+    e.add_argument("--model", default="qwen3-1.7b")
+    e.add_argument("--adapter", default=None, help="run dir containing adapter.safetensors")
+    e.add_argument("--episodes", type=int, default=50)
+    e.add_argument("--max-tokens", type=int, default=512)
+    e.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
     if args.cmd == "train":
         from smelt.trainer import train
@@ -135,6 +179,8 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "smoke":
         return run_smoke()
+    if args.cmd == "eval":
+        return run_eval(args)
     return run_bench(args)
 
 
