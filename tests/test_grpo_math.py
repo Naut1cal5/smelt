@@ -2,24 +2,38 @@ import math
 
 import mlx.core as mx
 
-from smelt.trainer import completion_mask, group_advantages, grpo_loss
+from smelt.trainer import completion_mask, grpo_loss, token_advantages
 
 
-def test_group_advantages_golden():
-    adv = group_advantages(mx.array([1.0, 0.0, 1.0, 1.0]), group_size=4)
-    std = math.sqrt(0.1875)  # population std of [1,0,1,1]
-    expect = [0.25 / (std + 1e-4), -0.75 / (std + 1e-4), 0.25 / (std + 1e-4), 0.25 / (std + 1e-4)]
-    assert all(abs(a - e) < 1e-4 for a, e in zip(adv.tolist(), expect))
+def _stats(returns):
+    m = sum(returns) / len(returns)
+    return m, (sum((r - m) ** 2 for r in returns) / len(returns)) ** 0.5
 
 
-def test_group_advantages_all_equal_is_zero():
-    adv = group_advantages(mx.array([0.5, 0.5, 0.5, 0.5]), group_size=4)
-    assert all(abs(a) < 1e-9 for a in adv.tolist())
+def test_terminal_only_reward_reduces_to_broadcast():
+    # group of 2 episodes, terminal-only rewards 1.0 and 0.0
+    mean, std = _stats([1.0, 0.0])
+    adv_hi = token_advantages([0.0, 1.0], [0, 0, 1, 1], mean, std)
+    adv_lo = token_advantages([0.0, 0.0], [0, 0, 1, 1], mean, std)
+    # every token gets the episode-level group advantage: (R - mean) / (std + eps)
+    assert all(a == adv_hi[0] for a in adv_hi)
+    assert all(a == adv_lo[0] for a in adv_lo)
+    assert adv_hi[0] > 0 > adv_lo[0]
+    assert abs(adv_hi[0] - (1.0 - 0.5) / (0.5 + 1e-4)) < 1e-9
 
 
-def test_group_advantages_two_groups():
-    adv = group_advantages(mx.array([1.0, 0.0, 0.0, 1.0]), group_size=2).tolist()
-    assert adv[0] > 0 and adv[1] < 0 and adv[2] < 0 and adv[3] > 0
+def test_return_to_go_credits_turns_with_future_reward_only():
+    # dense rewards [0.5, 0.5]: turn-0 tokens see rtg 1.0, turn-1 tokens see rtg 0.5
+    mean, std = _stats([1.0, 0.0])
+    adv = token_advantages([0.5, 0.5], [0, 1, 1], mean, std)
+    assert adv[0] == (1.0 - 0.5) / (0.5 + 1e-4)
+    assert adv[1] == adv[2] == (0.5 - 0.5) / (0.5 + 1e-4)
+
+
+def test_single_turn_matches_v01_formula():
+    mean, std = _stats([0.2, 0.8])
+    adv = token_advantages([0.2], [0, 0, 0], mean, std)
+    assert all(abs(a - (0.2 - 0.5) / (0.3 + 1e-4)) < 1e-9 for a in adv)
 
 
 def test_completion_mask_golden():

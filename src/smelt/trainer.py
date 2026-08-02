@@ -7,11 +7,25 @@ import mlx.core as mx
 # ---------------- pure math (unit-tested, model-free) ----------------
 
 
-def group_advantages(rewards: mx.array, group_size: int, eps: float = 1e-4) -> mx.array:
-    """Group-relative advantages: (r - group mean) / (group std + eps). rewards: [N]."""
-    r = rewards.reshape(-1, group_size)
-    adv = (r - r.mean(axis=1, keepdims=True)) / (r.std(axis=1, keepdims=True) + eps)
-    return adv.reshape(-1)
+def token_advantages(
+    turn_rewards: list[float],
+    turn_ids: list[int],
+    group_mean: float,
+    group_std: float,
+    eps: float = 1e-4,
+) -> list[float]:
+    """Per-token advantage: group-normalized return-to-go of the token's turn.
+
+    group_mean/std are over the group's episode returns. Terminal-only rewards make
+    every turn's return-to-go equal the episode return, so this reduces exactly to
+    the v0.1 GRPO broadcast. # ponytail: episode-level baseline for every turn;
+    turn-indexed baselines only if a dense-reward env shows early/late imbalance.
+    """
+    rtg, acc = [0.0] * len(turn_rewards), 0.0
+    for t in range(len(turn_rewards) - 1, -1, -1):
+        acc += turn_rewards[t]
+        rtg[t] = acc
+    return [(rtg[t] - group_mean) / (group_std + eps) for t in turn_ids]
 
 
 def completion_mask(prompt_lens: list[int], seq_lens: list[int], width: int) -> mx.array:
