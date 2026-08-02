@@ -90,19 +90,21 @@ advantage signal vanishes.
 
 ## Rollout engine: one prefill per group
 
-`RolloutEngine.rollout_group` exploits that all G completions share a prompt:
+`RolloutEngine.rollout_episode_group` exploits that all G episodes of a group share the
+same initial prompt (same `reset(seed)`):
 
 1. Encode the prompt once via the tokenizer's chat template
    (`add_generation_prompt=True`, `enable_thinking=False` where supported).
-2. Prefill the KV cache on rollout 0.
-3. For rollouts 1..G−1, **rewind the cache** to `prompt_len − 1` (`trim_prompt_cache`)
+2. Prefill the KV cache on episode 0; each episode's later turns keep extending the
+   same cache (observation tokens are prefilled, never re-rendered).
+3. For episodes 1..G−1, **rewind the cache** to `prompt_len − 1` (`trim_prompt_cache`)
    and re-feed only the final prompt token — no re-prefill, no cache copy.
 
-Each `Trajectory` records `{tokens, gen-time logprobs, decoded text, reward}`. A reward
-function that throws fails **that trajectory** (reward 0.0, traceback logged); it can
-never kill a run.
+Each `Trajectory` records `{tokens, gen-time logprobs, action_mask, turn_ids,
+turn_rewards, decoded actions}`. An env or reward that throws fails **that turn**
+(reward 0.0, episode ends, traceback logged); it can never kill a run.
 
-## Environments (M1)
+## Environments
 
 The `Env` protocol (`src/smelt/envs/`):
 
@@ -113,18 +115,14 @@ class Env(Protocol):
 ```
 
 The contract that makes this work with GRPO: **`reset(seed)` is deterministic in the
-seed** — the same seed replays the same episode. `as_examples(env, n, seed)` bridges any
-single-turn env into the trainer's `(prompt, reward_fn)` example format: example *i* is
-built from episode seed `seed·100003 + i`, and its reward closure re-`reset`s the env to
-that seed before `step(completion)`. The G rollouts of a group and their scoring all land
-on the same episode with no env cloning and no state carried between calls. Multi-turn
-episodes (`done=False`) raise — loudly, per-trajectory — until M2's native multi-turn
-rollouts land.
-
-Envs plug into the existing task namespace, so training needs no new machinery:
+seed** — the same seed replays the same episode, so the G rollouts of a group all start
+from the same problem with no env cloning. Since M2, *everything* trains through this
+protocol: `get_env(name)` is the one task factory, and v0.1's reward-fn tasks
+(`format`, `gsm8k`) wrap as single-turn `FnEnv`s. The M1 `as_examples` bridge is gone.
 
 ```bash
 uv run smelt train --reward code --model qwen3-1.7b --max-tokens 512     # MBPP env
+uv run smelt train --reward code-repair --max-turns 3 --max-tokens 512   # multi-turn (M2)
 uv run smelt train --reward hub:<env-id> ...                             # Environments Hub
 ```
 
@@ -156,9 +154,48 @@ uv run smelt eval --env code --model qwen3-1.7b --adapter runs/<name> --episodes
 ```
 
 Greedy decode (temperature 0, group size 1) over the **test split**, optional LoRA
-adapter loaded over the base, per-episode rewards + JSON summary. This is the
-specialization number a training reward curve cannot give you — the motivating lesson
-from v0.1's overnight run (below).
+adapter loaded over the base, per-episode rewards + JSON summary (pass `--max-turns 3`
+for multi-turn envs). Episode *i* uses seed `seed·100003 + i` — the same formula since
+M1, so before/after and pre/post-M2 evals stay comparable. This is the specialization
+number a training reward curve cannot give you — the motivating lesson from v0.1's
+overnight run (below).
+
+## Multi-turn rollouts (M2)
+
+One episode is one growing token sequence: generate an action, `env.step` it, splice the
+observation back in as tokens, keep generating — same KV cache throughout, history never
+re-rendered ("token-in token-out"). The observation fragment
+(`<|im_start|>user\n{obs}<|im_end|>\n<|im_start|>assistant\n…`) is derived from the
+tokenizer's own chat template by a marker-anchored probe (`observation_ids`), not
+hardcoded ChatML — and a round-trip test pins the incremental stream to the template's
+full render.
+
+Two mechanisms make the gradient honest:
+
+- **Observation-token masking.** Every `Trajectory` carries a per-token `action_mask`:
+  1 for tokens the model sampled, 0 for env-injected observation tokens (and the manual
+  eos that closes a truncated turn). Masked positions contribute nothing to the loss —
+  the model is never trained to predict the environment.
+- **Per-turn credit assignment.** Each turn gets its own reward from `env.step`; a
+  token's advantage is the group-normalized **return-to-go** of its turn (sum of that
+  turn's and later rewards). With terminal-only rewards this reduces exactly to the
+  standard GRPO episode broadcast — the v0.1 behavior is a special case, and `smelt
+  smoke` still gates it.
+
+Honest ceilings: the baseline for every turn is the group's *episode-return* mean/std
+(unbiased, but not turn-indexed); multi-turn sequences are longer, so if a flagship run
+approaches the memory budget, halve `grad_microbatch` before anything fancier.
+
+### CodeRepairEnv — propose → run tests → fix
+
+The first native multi-turn env (`--reward code-repair`): MBPP problems where a wrong
+solution comes back with the **first failing test and its traceback**, expected values
+redacted (`== <expected output hidden>` — in the test line *and* the traceback, which
+quotes the assert's source). Per-turn reward is the pass-fraction *delta*, so the episode
+return telescopes to the final pass fraction — directly comparable to single-turn
+`CodeEnv` numbers. Redaction starves the obvious hack (hardcoding shown expected values);
+an input-keyed lookup accumulated across turns remains possible and is documented in the
+code rather than pretended away.
 
 ## Reward layer: verifiable and hack-resistant
 
@@ -248,20 +285,24 @@ default 2) · `--max-tokens` · `--temperature` · `--lr` · `--kl-beta` · `--s
 ## Tests
 
 ```bash
-uv run pytest        # 55 tests, seconds, no model downloads
+uv run pytest -m "not slow"   # 64 tests, seconds, no model loads
+uv run pytest                 # +2 slow tests: real 0.6b multi-turn episodes
 ```
 
-Covered: GRPO math against hand-computed tensors (advantages, masking, clipped loss),
-reward functions incl. the adversarial sandbox cases, env protocol replay semantics,
-MBPP split hygiene, hub adapter against a verifiers-0.2.1-shaped fake, OOM retry policy,
-JSONL round-trip. The sandbox tests execute real subprocesses.
+Covered: GRPO math against hand-computed tensors (return-to-go advantages, observation
+masking, per-token clipped loss), reward functions incl. the adversarial sandbox cases,
+chat-template fragment round-trip, real 2-turn episodes on 0.6b (obs injected + masked),
+repair-env feedback redaction (no expected-value leaks, traceback included), MBPP split
+hygiene, hub adapter against a verifiers-0.2.1-shaped fake, OOM retry policy, JSONL
+round-trip. The sandbox tests execute real subprocesses.
 
-## Honest limitations of v0.1
+## Honest limitations
 
-- **Single-turn only.** The env protocol expresses multi-turn, but training rejects it
-  until M2 lands observation-token masking and per-turn credit assignment.
-- Rollout generation dominates wall-clock (synchronous engine); runs are
-  overnight-scale by design. Async rollouts are M3.
+- **Per-turn credit uses an episode-level baseline.** Return-to-go per turn, but
+  normalized against the group's episode returns — not turn-indexed values. Fine for
+  terminal-ish rewards; revisit if a dense-reward env shows early/late-turn imbalance.
+- Rollout generation dominates wall-clock (synchronous engine); multi-turn multiplies
+  it. Runs are overnight-scale by design. Async rollouts are M3.
 - The code sandbox is process isolation, not a security boundary.
 - Small models need care: token budgets that truncate mid-code-block score an honest 0
   (use `--max-tokens 512` for MBPP), and low sampling temperature on easy prompts
@@ -269,7 +310,6 @@ JSONL round-trip. The sandbox tests execute real subprocesses.
 
 ## Roadmap (abridged)
 
-M2 multi-turn tool rollouts → M3 async rollouts + zero-copy technical report →
-M4 hack-resistant reward library → M5 specialist recipes/zoo → M6 distributed rollouts
-over Thunderbolt. Details and rationale: the
-[design spec](docs/superpowers/specs/2026-08-02-forge-mlx-design.md).
+M3 async rollouts + zero-copy technical report → M4 hack-resistant reward library →
+M5 specialist recipes/zoo → M6 distributed rollouts over Thunderbolt. Details and
+rationale: the [design spec](docs/superpowers/specs/2026-08-02-forge-mlx-design.md).
