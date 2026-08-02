@@ -32,6 +32,12 @@ def test_infinite_loop_times_out():
     assert make_code_reward(TESTS, timeout_s=1.0)("q", hack) == 0.0
 
 
+def test_underscore_named_function():
+    # MBPP has underscore-named solutions (e.g. _sum); `import *` would drop them
+    good = "```python\ndef _sum(xs):\n    return sum(xs)\n```"
+    assert make_code_reward(["assert _sum([1, 2, 3]) == 6"], timeout_s=1.0)("q", good) == 1.0
+
+
 def test_extract_last_fence():
     c = "```python\nx = 1\n```\ntext\n```python\ny = 2\n```"
     assert extract_code(c) == "y = 2\n"
@@ -39,3 +45,9 @@ def test_extract_last_fence():
 
 def test_no_fence_uses_raw():
     assert extract_code("def add(a, b): return a + b") == "def add(a, b): return a + b"
+
+
+def test_def_fence_beats_trailing_usage_fence():
+    # Qwen-style: solution fence, then a separate "example usage" fence with asserts
+    c = "```python\ndef add(a, b):\n    return a + b\n```\nUsage:\n```python\nassert add(1, 1) == 2\n```"
+    assert extract_code(c) == "def add(a, b):\n    return a + b\n"

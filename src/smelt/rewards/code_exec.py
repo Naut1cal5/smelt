@@ -18,7 +18,11 @@ _FENCE_RE = re.compile(r"```(?:python)?\n(.*?)```", re.DOTALL)
 
 def extract_code(completion: str) -> str:
     blocks = _FENCE_RE.findall(completion)
-    return blocks[-1] if blocks else completion
+    if not blocks:
+        return completion
+    # prefer fences that define something: models often add a usage/assert fence last
+    defs = [b for b in blocks if re.search(r"^\s*(def|class)\s", b, re.MULTILINE)]
+    return (defs or blocks)[-1]
 
 
 def _set_limits():
@@ -34,10 +38,14 @@ def _set_limits():
 
 def _run_one(workdir: str, test: str, timeout_s: float) -> bool:
     marker = "FORGE_OK_" + secrets.token_hex(8)
-    # -I drops cwd from sys.path; re-add the workdir explicitly so `solution` imports
+    # -I drops cwd from sys.path; re-add the workdir explicitly so `solution` imports.
+    # globals().update instead of `import *`: MBPP solutions use underscore names (_sum)
+    # that `import *` silently drops.
     src = (
         f"import sys\nsys.path.insert(0, {workdir!r})\n"
-        f"from solution import *\n{test}\nprint({marker!r})"
+        "import solution\n"
+        "globals().update({k: v for k, v in vars(solution).items() if not k.startswith('__')})\n"
+        f"{test}\nprint({marker!r})"
     )
     try:
         proc = subprocess.run(
