@@ -34,10 +34,14 @@ def _set_limits():
 
 def _run_one(workdir: str, test: str, timeout_s: float) -> bool:
     marker = "FORGE_OK_" + secrets.token_hex(8)
-    # -I drops cwd from sys.path; re-add the workdir explicitly so `solution` imports
+    # -I drops cwd from sys.path; re-add the workdir explicitly so `solution` imports.
+    # globals().update instead of `import *`: MBPP solutions use underscore names (_sum)
+    # that `import *` silently drops.
     src = (
         f"import sys\nsys.path.insert(0, {workdir!r})\n"
-        f"from solution import *\n{test}\nprint({marker!r})"
+        "import solution\n"
+        "globals().update({k: v for k, v in vars(solution).items() if not k.startswith('__')})\n"
+        f"{test}\nprint({marker!r})"
     )
     try:
         proc = subprocess.run(
