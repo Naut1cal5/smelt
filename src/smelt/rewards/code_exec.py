@@ -18,7 +18,11 @@ _FENCE_RE = re.compile(r"```(?:python)?\n(.*?)```", re.DOTALL)
 
 def extract_code(completion: str) -> str:
     blocks = _FENCE_RE.findall(completion)
-    return blocks[-1] if blocks else completion
+    if not blocks:
+        return completion
+    # prefer fences that define something: models often add a usage/assert fence last
+    defs = [b for b in blocks if re.search(r"^\s*(def|class)\s", b, re.MULTILINE)]
+    return (defs or blocks)[-1]
 
 
 def _set_limits():

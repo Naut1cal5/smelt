@@ -45,3 +45,9 @@ def test_extract_last_fence():
 
 def test_no_fence_uses_raw():
     assert extract_code("def add(a, b): return a + b") == "def add(a, b): return a + b"
+
+
+def test_def_fence_beats_trailing_usage_fence():
+    # Qwen-style: solution fence, then a separate "example usage" fence with asserts
+    c = "```python\ndef add(a, b):\n    return a + b\n```\nUsage:\n```python\nassert add(1, 1) == 2\n```"
+    assert extract_code(c) == "def add(a, b):\n    return a + b\n"
