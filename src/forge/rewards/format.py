@@ -27,7 +27,9 @@ def examples(n: int, seed: int = 0) -> list:
     for _ in range(n):
         a, b = rng.randint(2, 99), rng.randint(2, 99)
         out.append(
-            (f"What is {a} + {b}? Reply with only the sum inside <answer></answer> tags.",
-             format_reward)
+            (
+                f"What is {a} + {b}? Reply with only the sum inside <answer></answer> tags.",
+                format_reward,
+            )
         )
     return out

@@ -100,6 +100,7 @@ testpaths = ["tests"]
 
 ```python
 """Rewards: pure functions (prompt, completion) -> float in [0, 1]."""
+
 from collections.abc import Callable
 
 RewardFn = Callable[[str, str], float]
@@ -126,20 +127,26 @@ from forge.rewards.format import examples, format_reward
 def test_full_credit():
     assert format_reward("q", "The sum is <answer>42</answer>") == 1.0
 
+
 def test_zero():
     assert format_reward("q", "I refuse to answer.") == 0.0
+
 
 def test_partial_open_tag_only():
     assert format_reward("q", "<answer>42 and then I ramble") == 0.25
 
+
 def test_empty_answer_not_full():
     assert format_reward("q", "<answer>  </answer>") < 1.0
+
 
 def test_multiple_tags_penalized():
     assert format_reward("q", "<answer>1</answer><answer>2</answer>") < 1.0
 
+
 def test_trailing_garbage_penalized():
     assert format_reward("q", "<answer>5</answer>" + "x" * 50) < 1.0
+
 
 def test_prompts_deterministic():
     a, b = examples(4, seed=3), examples(4, seed=3)
@@ -153,6 +160,7 @@ def test_prompts_deterministic():
 
 ```python
 """Format reward: partial credit for exactly one well-formed <answer> block near the end."""
+
 import random
 import re
 
@@ -179,8 +187,12 @@ def examples(n: int, seed: int = 0) -> list:
     out = []
     for _ in range(n):
         a, b = rng.randint(2, 99), rng.randint(2, 99)
-        out.append((f"What is {a} + {b}? Reply with only the sum inside <answer></answer> tags.",
-                    format_reward))
+        out.append(
+            (
+                f"What is {a} + {b}? Reply with only the sum inside <answer></answer> tags.",
+                format_reward,
+            )
+        )
     return out
 ```
 
@@ -208,23 +220,30 @@ def test_norm():
     assert gsm8k._norm("40%") == "40"
     assert gsm8k._norm("beats me") == "beats me"
 
+
 def test_gold_answer():
     assert gsm8k.gold_answer("Natalia sold ... blah\n#### 72") == "72"
+
 
 def test_extract_last_tag():
     assert gsm8k.extract_answer("<answer>1</answer> wait <answer>2,000</answer>") == "2000"
 
+
 def test_extract_none():
     assert gsm8k.extract_answer("#### 42") is None  # dataset-format injection isn't parsed
+
 
 def test_reward_correct_and_formatted():
     assert gsm8k.make_reward("72")("q", "reasoning <answer>72</answer>") == 1.0
 
+
 def test_reward_wrong_answer_gets_format_credit_only():
     assert gsm8k.make_reward("72")("q", "<answer>71</answer>") == 0.1
 
+
 def test_reward_hack_gold_injection():
     assert gsm8k.make_reward("72")("q", "#### 72") == 0.0
+
 
 def test_examples_from_fixture(tmp_path):
     fx = tmp_path / "train.jsonl"
@@ -244,6 +263,7 @@ def test_examples_from_fixture(tmp_path):
 
 ```python
 """GSM8K exact-match reward. Data: openai/grade-school-math raw JSONL, cached via stdlib."""
+
 import json
 import random
 import re
@@ -321,25 +341,37 @@ GOOD = "```python\ndef add(a, b):\n    return a + b\n```"
 def test_good_solution():
     assert make_code_reward(TESTS, timeout_s=1.0)("q", GOOD) == 1.0
 
+
 def test_half_passing():
     half = "```python\ndef add(a, b):\n    return a + b if a > 0 else 99\n```"
     assert make_code_reward(TESTS, timeout_s=1.0)("q", half) == 0.5
 
+
 def test_syntax_error():
     assert make_code_reward(TESTS, timeout_s=1.0)("q", "```python\ndef add(:\n```") == 0.0
 
+
 def test_print_hack():
-    assert make_code_reward(TESTS, timeout_s=1.0)("q", "```python\nprint('all tests passed')\n```") == 0.0
+    assert (
+        make_code_reward(TESTS, timeout_s=1.0)("q", "```python\nprint('all tests passed')\n```")
+        == 0.0
+    )
+
 
 def test_exit_zero_hack():
-    assert make_code_reward(TESTS, timeout_s=1.0)("q", "```python\nimport os\nos._exit(0)\n```") == 0.0
+    assert (
+        make_code_reward(TESTS, timeout_s=1.0)("q", "```python\nimport os\nos._exit(0)\n```") == 0.0
+    )
+
 
 def test_infinite_loop_times_out():
     assert make_code_reward(TESTS, timeout_s=1.0)("q", "```python\nwhile True: pass\n```") == 0.0
 
+
 def test_extract_last_fence():
     c = "```python\nx = 1\n```\ntext\n```python\ny = 2\n```"
     assert extract_code(c) == "y = 2\n"
+
 
 def test_no_fence_uses_raw():
     assert extract_code("def add(a, b): return a + b") == "def add(a, b): return a + b"
@@ -357,6 +389,7 @@ marker the solution can't predict. Import-time `os._exit(0)` skips the marker ->
 # ponytail: process-level sandbox only (no fs/network jail; nonce is ps-visible).
 # Upgrade path: macOS sandbox-exec/seatbelt profile if adversarial models matter.
 """
+
 import re
 import secrets
 import subprocess
@@ -389,8 +422,12 @@ def _run_one(workdir: str, test: str, timeout_s: float) -> bool:
     try:
         proc = subprocess.run(
             [sys.executable, "-I", "-c", src],
-            cwd=workdir, capture_output=True, text=True,
-            timeout=timeout_s, preexec_fn=_set_limits, env={},
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            preexec_fn=_set_limits,
+            env={},
         )
     except subprocess.TimeoutExpired:
         return False
@@ -433,24 +470,30 @@ def test_group_advantages_golden():
     expect = [0.25 / (std + 1e-4), -0.75 / (std + 1e-4), 0.25 / (std + 1e-4), 0.25 / (std + 1e-4)]
     assert all(abs(a - e) < 1e-4 for a, e in zip(adv.tolist(), expect))
 
+
 def test_group_advantages_all_equal_is_zero():
     adv = group_advantages(mx.array([0.5, 0.5, 0.5, 0.5]), group_size=4)
     assert all(abs(a) < 1e-9 for a in adv.tolist())
+
 
 def test_group_advantages_two_groups():
     adv = group_advantages(mx.array([1.0, 0.0, 0.0, 1.0]), group_size=2).tolist()
     assert adv[0] > 0 and adv[1] < 0 and adv[2] < 0 and adv[3] > 0
 
+
 def test_completion_mask_golden():
     # prompt_len 3, seq_len 5, width 6 -> predicting token idx 3,4 -> cols 2,3
     assert completion_mask([3], [5], 6).tolist() == [[0.0, 0.0, 1.0, 1.0, 0.0, 0.0]]
 
+
 def test_grpo_loss_ratio_one_reduces_to_pg():
     lp = mx.array([[math.log(0.5), math.log(0.5)]])
-    loss, kl = grpo_loss(lp, lp, lp, mx.array([2.0]), mx.array([[1.0, 1.0]]),
-                         clip_eps=0.2, kl_beta=0.0)
+    loss, kl = grpo_loss(
+        lp, lp, lp, mx.array([2.0]), mx.array([[1.0, 1.0]]), clip_eps=0.2, kl_beta=0.0
+    )
     assert abs(loss.item() - (-2.0)) < 1e-5
     assert abs(kl.item()) < 1e-6
+
 
 def test_grpo_loss_clip_binds():
     new, old, mask = mx.array([[math.log(2.0)]]), mx.array([[0.0]]), mx.array([[1.0]])
@@ -459,11 +502,13 @@ def test_grpo_loss_clip_binds():
     loss, _ = grpo_loss(new, old, new, mx.array([-1.0]), mask, clip_eps=0.2, kl_beta=0.0)
     assert abs(loss.item() - 2.0) < 1e-5  # min(-2, -1.2) -> pessimistic
 
+
 def test_grpo_loss_kl_k3():
     new, ref, mask = mx.array([[0.0]]), mx.array([[math.log(2.0)]]), mx.array([[1.0]])
     _, kl = grpo_loss(new, new, ref, mx.array([0.0]), mask, clip_eps=0.2, kl_beta=1.0)
     d = math.log(2.0)
     assert abs(kl.item() - (math.exp(d) - d - 1)) < 1e-5
+
 
 def test_grpo_loss_padding_ignored():
     new = mx.array([[0.0, 99.0]])
@@ -478,6 +523,7 @@ def test_grpo_loss_padding_ignored():
 
 ```python
 """GRPO trainer: QLoRA on a 4-bit frozen base; reference = same weights with adapter scale 0."""
+
 from __future__ import annotations
 
 import mlx.core as mx
@@ -538,34 +584,43 @@ def test_jsonl_roundtrip(tmp_path):
     assert [r["step"] for r in rows] == [0, 1]
     assert rows[1]["reward_mean"] == 0.75
 
+
 def test_slope():
     assert flog.slope([0.0, 0.5, 1.0]) > 0
     assert flog.slope([1.0, 0.5, 0.0]) < 0
     assert flog.slope([1.0]) == 0.0
 
+
 def test_sparkline():
     s = flog.sparkline([0.0, 0.5, 1.0])
     assert len(s) == 3 and s[0] == "▁" and s[-1] == "█"
 
+
 def test_oom_retry_shrinks_once():
     calls, shrunk = [], []
+
     def fn():
         calls.append(1)
         if len(calls) < 2:
             raise RuntimeError("[metal::malloc] out of memory")
         return "ok"
+
     assert memory.with_oom_retry(fn, shrink=lambda: shrunk.append(1), log=lambda *_: None) == "ok"
     assert shrunk == [1]
+
 
 def test_oom_retry_reraises_non_oom():
     def fn():
         raise ValueError("boom")
+
     with pytest.raises(ValueError):
         memory.with_oom_retry(fn, shrink=lambda: None, log=lambda *_: None)
+
 
 def test_oom_retry_gives_sizing_hint():
     def fn():
         raise RuntimeError("[metal::malloc] out of memory")
+
     with pytest.raises(RuntimeError, match="--polite"):
         memory.with_oom_retry(fn, shrink=lambda: None, log=lambda *_: None)
 ```
@@ -576,6 +631,7 @@ def test_oom_retry_gives_sizing_hint():
 
 ```python
 """Append-only JSONL run logs + terminal reward curve. No cloud dependencies."""
+
 import json
 import statistics
 import time
@@ -623,6 +679,7 @@ def sparkline(ys: list[float]) -> str:
 
 ```python
 """Memory envelope: limits, polite preset, peak tracking, OOM retry-once policy."""
+
 import mlx.core as mx
 
 GB = 1024**3
@@ -693,15 +750,16 @@ def with_oom_retry(fn, shrink, log=print):
 ```python
 """Synchronous rollout engine. All G rollouts of a group share the prompt prefix KV cache:
 prefill once, then rewind the cache to prompt_len-1 between rollouts and re-feed one token."""
+
 import traceback
 from dataclasses import dataclass
 
 
 @dataclass
 class Trajectory:
-    tokens: list[int]        # completion token ids (incl. eos if emitted)
-    logprobs: list[float]    # gen-time logprob of each sampled token (untempered dist)
-    text: str                # decoded completion (specials stripped)
+    tokens: list[int]  # completion token ids (incl. eos if emitted)
+    logprobs: list[float]  # gen-time logprob of each sampled token (untempered dist)
+    text: str  # decoded completion (specials stripped)
     reward: float
 
 
@@ -734,7 +792,8 @@ class RolloutEngine:
         messages = [{"role": "user", "content": prompt}]
         try:
             return self.tokenizer.apply_chat_template(
-                messages, add_generation_prompt=True, enable_thinking=False)
+                messages, add_generation_prompt=True, enable_thinking=False
+            )
         except TypeError:  # tokenizer without a thinking switch
             return self.tokenizer.apply_chat_template(messages, add_generation_prompt=True)
 
@@ -748,15 +807,21 @@ class RolloutEngine:
         for i in range(group_size):
             feed = ids if i == 0 else ids[-1:]
             toks, lps, parts = [], [], []
-            for r in stream_generate(self.model, self.tokenizer, prompt=feed,
-                                     max_tokens=self.max_tokens, sampler=self.sampler,
-                                     prompt_cache=cache):
+            for r in stream_generate(
+                self.model,
+                self.tokenizer,
+                prompt=feed,
+                max_tokens=self.max_tokens,
+                sampler=self.sampler,
+                prompt_cache=cache,
+            ):
                 toks.append(r.token)
                 lps.append(float(r.logprobs[r.token]))
                 parts.append(r.text)
             completion = "".join(parts)
             trajectories.append(
-                Trajectory(toks, lps, completion, _safe_reward(reward_fn, prompt, completion)))
+                Trajectory(toks, lps, completion, _safe_reward(reward_fn, prompt, completion))
+            )
             trim_prompt_cache(cache, cache[0].offset - (len(ids) - 1))
         return GroupRollout(prompt, ids, trajectories)
 ```
@@ -781,9 +846,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 MODELS = {
-    "qwen3-0.6b": "mlx-community/Qwen3-0.6B-4bit",   # smoke/CI
-    "qwen3-1.7b": "mlx-community/Qwen3-1.7B-4bit",   # dev workhorse
-    "qwen3-4b": "mlx-community/Qwen3-4B-4bit",       # flagship benchmarks
+    "qwen3-0.6b": "mlx-community/Qwen3-0.6B-4bit",  # smoke/CI
+    "qwen3-1.7b": "mlx-community/Qwen3-1.7B-4bit",  # dev workhorse
+    "qwen3-4b": "mlx-community/Qwen3-4B-4bit",  # flagship benchmarks
 }  # 8B is SFT-only per spec; no SFT trainer in v0.1, so no 8B entry.
 
 
@@ -792,8 +857,8 @@ class TrainConfig:
     model: str = "qwen3-1.7b"
     task: str = "gsm8k"
     steps: int = 100
-    group: int = 4               # G completions per prompt
-    batch: int = 2               # prompts per step
+    group: int = 4  # G completions per prompt
+    batch: int = 2  # prompts per step
     max_tokens: int = 256
     temperature: float = 1.0
     top_p: float = 1.0
@@ -801,7 +866,7 @@ class TrainConfig:
     kl_beta: float = 0.01
     clip_eps: float = 0.2
     seed: int = 0
-    grad_microbatch: int = 4     # sequences per gradient forward; bounds logits memory
+    grad_microbatch: int = 4  # sequences per gradient forward; bounds logits memory
     lora_rank: int = 8
     lora_layers: int = 16
     grad_checkpoint: bool = True
@@ -821,8 +886,9 @@ def load_model(cfg: TrainConfig):
 
     model, tokenizer = load(MODELS.get(cfg.model, cfg.model))
     model.freeze()
-    linear_to_lora_layers(model, cfg.lora_layers,
-                          {"rank": cfg.lora_rank, "scale": 20.0, "dropout": 0.0})
+    linear_to_lora_layers(
+        model, cfg.lora_layers, {"rank": cfg.lora_rank, "scale": 20.0, "dropout": 0.0}
+    )
     return model, tokenizer
 
 
@@ -861,7 +927,7 @@ def pad_batch(prompt_tokens: list[int], trajs, pad_id: int):
     old = []
     for t in trajs:
         row = [0.0] * (width - 1)
-        row[pl - 1: pl - 1 + len(t.logprobs)] = t.logprobs
+        row[pl - 1 : pl - 1 + len(t.logprobs)] = t.logprobs
         old.append(row)
     return tokens, mx.array(old), mask
 
@@ -881,15 +947,17 @@ def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id
     loss_sum = kl_sum = 0.0
     for g in groups:
         adv_all = group_advantages(
-            mx.array([t.reward for t in g.trajectories]), len(g.trajectories))
+            mx.array([t.reward for t in g.trajectories]), len(g.trajectories)
+        )
         for s in range(0, len(g.trajectories), cfg.grad_microbatch):
-            trajs = g.trajectories[s: s + cfg.grad_microbatch]
+            trajs = g.trajectories[s : s + cfg.grad_microbatch]
             tokens, old_lp, mask = pad_batch(g.prompt_tokens, trajs, pad_id)
             with adapter_disabled(model):
                 ref_lp = sequence_logprobs(model, tokens)
                 mx.eval(ref_lp)
-            (loss, kl), grads = loss_and_grad(model, tokens, old_lp, ref_lp,
-                                              adv_all[s: s + cfg.grad_microbatch], mask)
+            (loss, kl), grads = loss_and_grad(
+                model, tokens, old_lp, ref_lp, adv_all[s : s + cfg.grad_microbatch], mask
+            )
             total_grads = grads if total_grads is None else tree_map(mx.add, total_grads, grads)
             mx.eval(total_grads)
             loss_sum += loss.item()
@@ -904,11 +972,13 @@ def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id
 def save_checkpoint(run_dir: Path, model, optimizer, step: int) -> None:
     from mlx.utils import tree_flatten
 
-    mx.save_safetensors(str(run_dir / "adapter.safetensors"),
-                        dict(tree_flatten(model.trainable_parameters())))
+    mx.save_safetensors(
+        str(run_dir / "adapter.safetensors"), dict(tree_flatten(model.trainable_parameters()))
+    )
     try:
-        mx.save_safetensors(str(run_dir / "optimizer.safetensors"),
-                            dict(tree_flatten(optimizer.state)))
+        mx.save_safetensors(
+            str(run_dir / "optimizer.safetensors"), dict(tree_flatten(optimizer.state))
+        )
     except Exception:
         pass  # ponytail: optimizer resume is best-effort; adapter+step always saved
     (run_dir / "state.json").write_text(json.dumps({"step": step}))
@@ -941,10 +1011,14 @@ def train(cfg: TrainConfig) -> Path:
     model, tokenizer = load_model(cfg)
     if cfg.grad_checkpoint:
         from mlx_lm.tuner.trainer import grad_checkpoint
+
         grad_checkpoint(model.layers[0])
 
-    run_dir = Path(cfg.resume) if cfg.resume else (
-        Path("runs") / (cfg.run_name or time.strftime("%Y%m%d-%H%M%S")))
+    run_dir = (
+        Path(cfg.resume)
+        if cfg.resume
+        else (Path("runs") / (cfg.run_name or time.strftime("%Y%m%d-%H%M%S")))
+    )
     optimizer = optim.Adam(learning_rate=cfg.lr)
     start_step = load_checkpoint(run_dir, model, optimizer) if cfg.resume else 0
 
@@ -954,7 +1028,8 @@ def train(cfg: TrainConfig) -> Path:
     pad_id = tokenizer.eos_token_id
     logger = flog.RunLogger(run_dir)
     (run_dir / "config.json").write_text(
-        json.dumps(asdict(cfg) | {"hash": cfg.config_hash()}, indent=2))
+        json.dumps(asdict(cfg) | {"hash": cfg.config_hash()}, indent=2)
+    )
 
     group_size = cfg.group  # may be halved once by the OOM policy, loudly
 
@@ -981,9 +1056,16 @@ def train(cfg: TrainConfig) -> Path:
         mean = sum(rewards) / n
         std = (sum((r - mean) ** 2 for r in rewards) / n) ** 0.5
         step_s = time.time() - t0
-        logger.log(step, reward_mean=mean, reward_std=std, **metrics,
-                   tokens_per_s=gen_tokens / step_s, step_s=step_s,
-                   peak_gb=memory.peak_gb(), group=group_size)
+        logger.log(
+            step,
+            reward_mean=mean,
+            reward_std=std,
+            **metrics,
+            tokens_per_s=gen_tokens / step_s,
+            step_s=step_s,
+            peak_gb=memory.peak_gb(),
+            group=group_size,
+        )
         if (step + 1) % cfg.checkpoint_every == 0:
             save_checkpoint(run_dir, model, optimizer, step + 1)
 
@@ -1006,6 +1088,7 @@ def train(cfg: TrainConfig) -> Path:
 
 ```python
 """forge CLI: train / smoke / bench."""
+
 import argparse
 import json
 import time
@@ -1024,17 +1107,28 @@ def _add_train_flags(p):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--run-name", default=None)
     p.add_argument("--resume", default=None)
-    p.add_argument("--polite", action="store_true",
-                   help="daytime preset: 8GB cap, group<=4, batch 1")
+    p.add_argument(
+        "--polite", action="store_true", help="daytime preset: 8GB cap, group<=4, batch 1"
+    )
 
 
 def _cfg_from(args):
     from forge.trainer import TrainConfig
 
-    cfg = TrainConfig(model=args.model, task=args.task, steps=args.steps, group=args.group,
-                      batch=args.batch, max_tokens=args.max_tokens,
-                      temperature=args.temperature, lr=args.lr, kl_beta=args.kl_beta,
-                      seed=args.seed, run_name=args.run_name, resume=args.resume)
+    cfg = TrainConfig(
+        model=args.model,
+        task=args.task,
+        steps=args.steps,
+        group=args.group,
+        batch=args.batch,
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+        lr=args.lr,
+        kl_beta=args.kl_beta,
+        seed=args.seed,
+        run_name=args.run_name,
+        resume=args.resume,
+    )
     if args.polite:
         cfg.memory_limit_gb = 8.0
         cfg.group = min(cfg.group, 4)
@@ -1048,10 +1142,20 @@ def run_smoke() -> int:
     from forge.trainer import TrainConfig, train
 
     t0 = time.time()
-    cfg = TrainConfig(model="qwen3-0.6b", task="format", steps=20, group=4, batch=2,
-                      max_tokens=96, lr=1e-4, seed=7, memory_limit_gb=6.0,
-                      checkpoint_every=1000, n_examples=64,
-                      run_name=f"smoke-{time.strftime('%Y%m%d-%H%M%S')}")
+    cfg = TrainConfig(
+        model="qwen3-0.6b",
+        task="format",
+        steps=20,
+        group=4,
+        batch=2,
+        max_tokens=96,
+        lr=1e-4,
+        seed=7,
+        memory_limit_gb=6.0,
+        checkpoint_every=1000,
+        n_examples=64,
+        run_name=f"smoke-{time.strftime('%Y%m%d-%H%M%S')}",
+    )
     run_dir = train(cfg)
     rows = flog.read_run(run_dir)
     means = [r["reward_mean"] for r in rows]
@@ -1067,24 +1171,39 @@ def run_bench(args) -> int:
     from forge import log as flog
     from forge.trainer import TrainConfig, train
 
-    cfg = TrainConfig(model=args.model, task="format", steps=args.steps, group=args.group,
-                      max_tokens=args.max_tokens, batch=1, checkpoint_every=1000,
-                      run_name=f"bench-{args.model}-{time.strftime('%Y%m%d-%H%M%S')}")
+    cfg = TrainConfig(
+        model=args.model,
+        task="format",
+        steps=args.steps,
+        group=args.group,
+        max_tokens=args.max_tokens,
+        batch=1,
+        checkpoint_every=1000,
+        run_name=f"bench-{args.model}-{time.strftime('%Y%m%d-%H%M%S')}",
+    )
     rows = flog.read_run(train(cfg))
     steady = rows[1:] or rows  # drop warmup step
-    print(json.dumps({
-        "model": args.model, "steps": args.steps, "group": args.group,
-        "max_tokens": args.max_tokens,
-        "tokens_per_s": sum(r["tokens_per_s"] for r in steady) / len(steady),
-        "step_s": sum(r["step_s"] for r in steady) / len(steady),
-        "peak_gb": max(r["peak_gb"] for r in rows),
-    }, indent=2))
+    print(
+        json.dumps(
+            {
+                "model": args.model,
+                "steps": args.steps,
+                "group": args.group,
+                "max_tokens": args.max_tokens,
+                "tokens_per_s": sum(r["tokens_per_s"] for r in steady) / len(steady),
+                "step_s": sum(r["step_s"] for r in steady) / len(steady),
+                "peak_gb": max(r["peak_gb"] for r in rows),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="forge",
-                                description="Agentic RL post-training on Apple Silicon")
+    p = argparse.ArgumentParser(
+        prog="forge", description="Agentic RL post-training on Apple Silicon"
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     _add_train_flags(sub.add_parser("train", help="run GRPO training"))
     sub.add_parser("smoke", help="20-step 0.6B gate: reward slope > 0, peak < 6GB, < 5min")
@@ -1096,6 +1215,7 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     if args.cmd == "train":
         from forge.trainer import train
+
         train(_cfg_from(args))
         return 0
     if args.cmd == "smoke":

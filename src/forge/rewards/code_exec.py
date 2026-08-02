@@ -35,8 +35,10 @@ def _set_limits():
 def _run_one(workdir: str, test: str, timeout_s: float) -> bool:
     marker = "FORGE_OK_" + secrets.token_hex(8)
     # -I drops cwd from sys.path; re-add the workdir explicitly so `solution` imports
-    src = (f"import sys\nsys.path.insert(0, {workdir!r})\n"
-           f"from solution import *\n{test}\nprint({marker!r})")
+    src = (
+        f"import sys\nsys.path.insert(0, {workdir!r})\n"
+        f"from solution import *\n{test}\nprint({marker!r})"
+    )
     try:
         proc = subprocess.run(
             [sys.executable, "-I", "-c", src],

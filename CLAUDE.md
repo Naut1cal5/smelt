@@ -22,5 +22,7 @@ Multi-turn, environment-in-the-loop agentic RL post-training for MLX/Apple Silic
 
 ## Status
 
-- 2026-08-02: spec approved, repo scaffolded, no code yet. Next: implementation plan for M0/v0.1 (single-turn GRPO end-to-end on 1.7B), then build.
+- 2026-08-02: **M0/v0.1 landed.** Single-turn GRPO end-to-end (trainer, rollout engine, format/gsm8k/code-exec rewards, memory envelope, JSONL logging, CLI). `forge smoke` green (slope +0.0118, peak 1.65GB, 30s). Plan: [docs/superpowers/plans/2026-08-02-m0-single-turn-grpo.md](docs/superpowers/plans/2026-08-02-m0-single-turn-grpo.md). Pending: overnight 4B benchmark run + mlx-lm-lora comparison (commands in `benchmarks/README.md`). Next: M1 (`Env` protocol + Environments-Hub adapter).
+- Tuning facts (measured): lr ≥2e-5 with scale-20 LoRA collapses 0.6B (KL explodes); defaults are lr 1e-5, kl_beta 0.04, grad-norm clip 1.0. Rollout sampling needs temp ≥1.2 on easy prompts or groups are identical (zero advantage).
+- Gotcha: iCloud re-applies `UF_HIDDEN` to `.venv` contents, which makes Python skip the editable `.pth` → `chflags -R nohidden .venv` if `import forge` fails (pytest is immune via `pythonpath = ["src"]`).
 - When code lands: run `/graphify` after significant additions so `graphify-out/` stays a current map for future sessions.

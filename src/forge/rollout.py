@@ -42,7 +42,8 @@ class RolloutEngine:
         messages = [{"role": "user", "content": prompt}]
         try:
             return self.tokenizer.apply_chat_template(
-                messages, add_generation_prompt=True, enable_thinking=False)
+                messages, add_generation_prompt=True, enable_thinking=False
+            )
         except TypeError:  # tokenizer without a thinking switch
             return self.tokenizer.apply_chat_template(messages, add_generation_prompt=True)
 
@@ -56,14 +57,20 @@ class RolloutEngine:
         for i in range(group_size):
             feed = ids if i == 0 else ids[-1:]
             toks, lps, parts = [], [], []
-            for r in stream_generate(self.model, self.tokenizer, prompt=feed,
-                                     max_tokens=self.max_tokens, sampler=self.sampler,
-                                     prompt_cache=cache):
+            for r in stream_generate(
+                self.model,
+                self.tokenizer,
+                prompt=feed,
+                max_tokens=self.max_tokens,
+                sampler=self.sampler,
+                prompt_cache=cache,
+            ):
                 toks.append(r.token)
                 lps.append(float(r.logprobs[r.token]))
                 parts.append(r.text)
             completion = "".join(parts)
             trajectories.append(
-                Trajectory(toks, lps, completion, _safe_reward(reward_fn, prompt, completion)))
+                Trajectory(toks, lps, completion, _safe_reward(reward_fn, prompt, completion))
+            )
             trim_prompt_cache(cache, cache[0].offset - (len(ids) - 1))
         return GroupRollout(prompt, ids, trajectories)

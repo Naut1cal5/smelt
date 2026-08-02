@@ -16,8 +16,9 @@ def main() -> None:
 
     fig, ax = plt.subplots(figsize=(8, 4.5))
     ax.plot(steps, means, lw=2)
-    ax.fill_between(steps, [m - s for m, s in zip(means, stds)],
-                    [m + s for m, s in zip(means, stds)], alpha=0.2)
+    ax.fill_between(
+        steps, [m - s for m, s in zip(means, stds)], [m + s for m, s in zip(means, stds)], alpha=0.2
+    )
     ax.set_xlabel("GRPO step")
     ax.set_ylabel("reward")
     ax.set_title(run_dir.name)

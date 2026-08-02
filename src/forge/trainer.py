@@ -219,8 +219,10 @@ def train(cfg: TrainConfig) -> Path:
 
         grad_checkpoint(model.layers[0])
 
-    run_dir = Path(cfg.resume) if cfg.resume else (
-        Path("runs") / (cfg.run_name or time.strftime("%Y%m%d-%H%M%S"))
+    run_dir = (
+        Path(cfg.resume)
+        if cfg.resume
+        else (Path("runs") / (cfg.run_name or time.strftime("%Y%m%d-%H%M%S")))
     )
     optimizer = optim.Adam(learning_rate=cfg.lr)
     start_step = load_checkpoint(run_dir, model, optimizer) if cfg.resume else 0

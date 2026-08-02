@@ -29,8 +29,9 @@ def test_completion_mask_golden():
 
 def test_grpo_loss_ratio_one_reduces_to_pg():
     lp = mx.array([[math.log(0.5), math.log(0.5)]])
-    loss, kl = grpo_loss(lp, lp, lp, mx.array([2.0]), mx.array([[1.0, 1.0]]),
-                         clip_eps=0.2, kl_beta=0.0)
+    loss, kl = grpo_loss(
+        lp, lp, lp, mx.array([2.0]), mx.array([[1.0, 1.0]]), clip_eps=0.2, kl_beta=0.0
+    )
     assert abs(loss.item() - (-2.0)) < 1e-5
     assert abs(kl.item()) < 1e-6
 

@@ -13,22 +13,33 @@ def _add_train_flags(p):
     p.add_argument("--batch", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--temperature", type=float, default=1.0)
-    p.add_argument("--lr", type=float, default=2e-5)
-    p.add_argument("--kl-beta", type=float, default=0.01)
+    p.add_argument("--lr", type=float, default=1e-5)
+    p.add_argument("--kl-beta", type=float, default=0.04)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--run-name", default=None)
     p.add_argument("--resume", default=None)
-    p.add_argument("--polite", action="store_true",
-                   help="daytime preset: 8GB cap, group<=4, batch 1")
+    p.add_argument(
+        "--polite", action="store_true", help="daytime preset: 8GB cap, group<=4, batch 1"
+    )
 
 
 def _cfg_from(args):
     from forge.trainer import TrainConfig
 
-    cfg = TrainConfig(model=args.model, task=args.task, steps=args.steps, group=args.group,
-                      batch=args.batch, max_tokens=args.max_tokens,
-                      temperature=args.temperature, lr=args.lr, kl_beta=args.kl_beta,
-                      seed=args.seed, run_name=args.run_name, resume=args.resume)
+    cfg = TrainConfig(
+        model=args.model,
+        task=args.task,
+        steps=args.steps,
+        group=args.group,
+        batch=args.batch,
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+        lr=args.lr,
+        kl_beta=args.kl_beta,
+        seed=args.seed,
+        run_name=args.run_name,
+        resume=args.resume,
+    )
     if args.polite:
         cfg.memory_limit_gb = 8.0
         cfg.group = min(cfg.group, 4)
@@ -44,10 +55,22 @@ def run_smoke() -> int:
     t0 = time.time()
     # lr/temp/kl tuned empirically on this preset: hotter lr (2e-5+) makes 0.6B collapse
     # (KL explodes, reward -> 0); temp 1.2 un-saturates the baseline so a slope exists.
-    cfg = TrainConfig(model="qwen3-0.6b", task="format", steps=20, group=4, batch=2,
-                      max_tokens=96, temperature=1.2, lr=5e-6, kl_beta=0.04, seed=7,
-                      memory_limit_gb=6.0, checkpoint_every=1000, n_examples=64,
-                      run_name=f"smoke-{time.strftime('%Y%m%d-%H%M%S')}")
+    cfg = TrainConfig(
+        model="qwen3-0.6b",
+        task="format",
+        steps=20,
+        group=4,
+        batch=2,
+        max_tokens=96,
+        temperature=1.2,
+        lr=5e-6,
+        kl_beta=0.04,
+        seed=7,
+        memory_limit_gb=6.0,
+        checkpoint_every=1000,
+        n_examples=64,
+        run_name=f"smoke-{time.strftime('%Y%m%d-%H%M%S')}",
+    )
     run_dir = train(cfg)
     rows = flog.read_run(run_dir)
     means = [r["reward_mean"] for r in rows]
@@ -63,24 +86,39 @@ def run_bench(args) -> int:
     from forge import log as flog
     from forge.trainer import TrainConfig, train
 
-    cfg = TrainConfig(model=args.model, task="format", steps=args.steps, group=args.group,
-                      max_tokens=args.max_tokens, batch=1, checkpoint_every=1000,
-                      run_name=f"bench-{args.model}-{time.strftime('%Y%m%d-%H%M%S')}")
+    cfg = TrainConfig(
+        model=args.model,
+        task="format",
+        steps=args.steps,
+        group=args.group,
+        max_tokens=args.max_tokens,
+        batch=1,
+        checkpoint_every=1000,
+        run_name=f"bench-{args.model}-{time.strftime('%Y%m%d-%H%M%S')}",
+    )
     rows = flog.read_run(train(cfg))
     steady = rows[1:] or rows  # drop warmup step
-    print(json.dumps({
-        "model": args.model, "steps": args.steps, "group": args.group,
-        "max_tokens": args.max_tokens,
-        "tokens_per_s": sum(r["tokens_per_s"] for r in steady) / len(steady),
-        "step_s": sum(r["step_s"] for r in steady) / len(steady),
-        "peak_gb": max(r["peak_gb"] for r in rows),
-    }, indent=2))
+    print(
+        json.dumps(
+            {
+                "model": args.model,
+                "steps": args.steps,
+                "group": args.group,
+                "max_tokens": args.max_tokens,
+                "tokens_per_s": sum(r["tokens_per_s"] for r in steady) / len(steady),
+                "step_s": sum(r["step_s"] for r in steady) / len(steady),
+                "peak_gb": max(r["peak_gb"] for r in rows),
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="forge",
-                                description="Agentic RL post-training on Apple Silicon")
+    p = argparse.ArgumentParser(
+        prog="forge", description="Agentic RL post-training on Apple Silicon"
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     _add_train_flags(sub.add_parser("train", help="run GRPO training"))
     sub.add_parser("smoke", help="20-step 0.6B gate: reward slope > 0, peak < 6GB, < 5min")
