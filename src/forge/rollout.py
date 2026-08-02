@@ -24,7 +24,7 @@ def _safe_reward(reward_fn, prompt: str, completion: str) -> float:
     """A throwing reward fails the trajectory (0.0, logged), never the run."""
     try:
         return float(reward_fn(prompt, completion))
-    except Exception:
+    except Exception:  # noqa: BLE001 — spec: any reward exception fails the trajectory only
         print(f"reward error on completion {completion[:80]!r}:\n{traceback.format_exc()}")
         return 0.0
 
