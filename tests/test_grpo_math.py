@@ -1,8 +1,10 @@
 import math
 
 import mlx.core as mx
+import pytest
 
-from smelt.trainer import completion_mask, grpo_loss, token_advantages
+from smelt.rollout import Trajectory
+from smelt.trainer import grpo_loss, pad_batch, token_advantages
 
 
 def _stats(returns):
@@ -36,9 +38,25 @@ def test_single_turn_matches_v01_formula():
     assert all(abs(a - (0.2 - 0.5) / (0.3 + 1e-4)) < 1e-9 for a in adv)
 
 
-def test_completion_mask_golden():
-    # prompt_len 3, seq_len 5, width 6 -> predicting token idx 3,4 -> cols 2,3
-    assert completion_mask([3], [5], 6).tolist() == [[0.0, 0.0, 1.0, 1.0, 0.0, 0.0]]
+def _traj(tokens, mask, lps, turn_ids, turn_rewards):
+    return Trajectory(tokens, lps, mask, turn_ids, turn_rewards, "")
+
+
+def test_pad_batch_masks_obs_and_pad_positions():
+    # prompt [7, 8]; traj A: action(2 toks) obs(1 tok) action(1 tok); traj B: action(1 tok)
+    a = _traj([10, 11, 90, 12], [1, 1, 0, 1], [-0.1, -0.2, 0.0, -0.3], [0, 0, 1, 1], [0.5, 0.5])
+    b = _traj([20], [1], [-0.5], [0], [1.0])
+    adv = [[1.0, 1.0, 1.0, 0.0], [2.0]]
+    tokens, old, mask, advm = pad_batch([7, 8], [a, b], pad_id=0, advantages=adv)
+    assert tokens.shape == (2, 6) and tokens.tolist()[0] == [7, 8, 10, 11, 90, 12]
+    assert tokens.tolist()[1] == [7, 8, 20, 0, 0, 0]
+    # width-1 = 5 target positions; completion token j sits at target position pl-1+j = 1+j
+    assert mask.tolist()[0] == [0.0, 1.0, 1.0, 0.0, 1.0]  # obs position masked
+    assert mask.tolist()[1] == [0.0, 1.0, 0.0, 0.0, 0.0]  # pad positions masked
+    assert old.tolist()[0] == pytest.approx([0.0, -0.1, -0.2, 0.0, -0.3])
+    assert advm.tolist()[0] == pytest.approx([0.0, 1.0, 1.0, 1.0, 0.0])
+    assert advm.tolist()[1] == pytest.approx([0.0, 2.0, 0.0, 0.0, 0.0])
+    assert abs(a.reward - 1.0) < 1e-9  # reward property = episode return
 
 
 def test_grpo_loss_ratio_one_reduces_to_pg():

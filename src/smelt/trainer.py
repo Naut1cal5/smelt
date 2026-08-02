@@ -28,14 +28,6 @@ def token_advantages(
     return [(rtg[t] - group_mean) / (group_std + eps) for t in turn_ids]
 
 
-def completion_mask(prompt_lens: list[int], seq_lens: list[int], width: int) -> mx.array:
-    """Mask over target positions (tokens[:, 1:]) selecting completion tokens only."""
-    pos = mx.arange(width)[None, :]
-    pl = mx.array(prompt_lens)[:, None]
-    sl = mx.array(seq_lens)[:, None]
-    return ((pos >= pl - 1) & (pos < sl - 1)).astype(mx.float32)
-
-
 def grpo_loss(new_logp, old_logp, ref_logp, advantages, mask, clip_eps: float, kl_beta: float):
     """Token-mean clipped PG + k3 KL to reference. logp/mask/advantages: [B, T]."""
     adv = advantages  # per-token; constant rows reproduce the v0.1 broadcast
@@ -135,18 +127,27 @@ def sequence_logprobs(model, tokens: mx.array) -> mx.array:
     return mx.take_along_axis(logp, tokens[:, 1:, None], axis=-1).squeeze(-1)
 
 
-def pad_batch(prompt_tokens: list[int], trajs, pad_id: int):
+def pad_batch(prompt_tokens: list[int], trajs, pad_id: int, advantages: list[list[float]]):
+    """Pad a group slice to a [B, W] token batch; per-target-position old-logprob, train
+    mask, and advantage rows come from each trajectory's own action_mask/turn structure.
+    Completion token j (seq index pl+j) is predicted at target position pl-1+j."""
     seqs = [prompt_tokens + t.tokens for t in trajs]
     width = max(len(s) for s in seqs)
     tokens = mx.array([s + [pad_id] * (width - len(s)) for s in seqs])
     pl = len(prompt_tokens)
-    mask = completion_mask([pl] * len(seqs), [len(s) for s in seqs], width - 1)
-    old = []
-    for t in trajs:
-        row = [0.0] * (width - 1)
-        row[pl - 1 : pl - 1 + len(t.logprobs)] = t.logprobs
-        old.append(row)
-    return tokens, mx.array(old), mask
+    old_rows, mask_rows, adv_rows = [], [], []
+    for t, adv in zip(trajs, advantages):
+        old = [0.0] * (width - 1)
+        m = [0.0] * (width - 1)
+        a = [0.0] * (width - 1)
+        for j, (am, lp, ad) in enumerate(zip(t.action_mask, t.logprobs, adv)):
+            old[pl - 1 + j] = lp
+            m[pl - 1 + j] = float(am)
+            a[pl - 1 + j] = ad
+        old_rows.append(old)
+        mask_rows.append(m)
+        adv_rows.append(a)
+    return tokens, mx.array(old_rows), mx.array(mask_rows), mx.array(adv_rows)
 
 
 def make_loss_fn(cfg: TrainConfig):
@@ -164,18 +165,19 @@ def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id
     total_grads, n_micro = None, 0
     loss_sum = kl_sum = 0.0
     for g in groups:
-        adv_all = group_advantages(
-            mx.array([t.reward for t in g.trajectories]), len(g.trajectories)
-        )
+        returns = [t.reward for t in g.trajectories]
+        gmean = sum(returns) / len(returns)
+        gstd = (sum((r - gmean) ** 2 for r in returns) / len(returns)) ** 0.5
+        advs = [token_advantages(t.turn_rewards, t.turn_ids, gmean, gstd) for t in g.trajectories]
         for s in range(0, len(g.trajectories), cfg.grad_microbatch):
             trajs = g.trajectories[s : s + cfg.grad_microbatch]
-            tokens, old_lp, mask = pad_batch(g.prompt_tokens, trajs, pad_id)
+            tokens, old_lp, mask, adv = pad_batch(
+                g.prompt_tokens, trajs, pad_id, advs[s : s + cfg.grad_microbatch]
+            )
             with adapter_disabled(model):
                 ref_lp = sequence_logprobs(model, tokens)
                 mx.eval(ref_lp)
-            (loss, kl), grads = loss_and_grad(
-                model, tokens, old_lp, ref_lp, adv_all[s : s + cfg.grad_microbatch], mask
-            )
+            (loss, kl), grads = loss_and_grad(model, tokens, old_lp, ref_lp, adv, mask)
             total_grads = grads if total_grads is None else tree_map(mx.add, total_grads, grads)
             mx.eval(total_grads)
             loss_sum += loss.item()

@@ -7,10 +7,16 @@ from dataclasses import dataclass
 
 @dataclass
 class Trajectory:
-    tokens: list[int]  # completion token ids (incl. eos if emitted)
-    logprobs: list[float]  # gen-time logprob of each sampled token (untempered dist)
-    text: str  # decoded completion (specials stripped)
-    reward: float
+    tokens: list[int]  # completion-side tokens: sampled actions + injected obs fragments
+    logprobs: list[float]  # gen-time logprob per sampled token; 0.0 at obs positions
+    action_mask: list[int]  # 1 = model-sampled (trained), 0 = env-injected (masked)
+    turn_ids: list[int]  # turn index per token (obs tokens take the following turn's id)
+    turn_rewards: list[float]  # one reward per completed turn
+    text: str  # decoded action texts, "\n"-joined (specials stripped)
+
+    @property
+    def reward(self) -> float:  # episode return; keeps v0.1 call sites (eval, logging)
+        return sum(self.turn_rewards)
 
 
 @dataclass
