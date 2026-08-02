@@ -64,7 +64,8 @@ class TrainConfig:
     steps: int = 100
     group: int = 4  # G completions per prompt
     batch: int = 2  # prompts per step
-    max_tokens: int = 256
+    max_tokens: int = 256  # per-turn generation cap
+    max_turns: int = 1  # episode turn cap; >1 enables multi-turn envs (M2)
     temperature: float = 1.0
     top_p: float = 1.0
     lr: float = 1e-5  # >=2e-5 destabilized 0.6B in smoke tuning; scale-20 LoRA amplifies steps
@@ -224,7 +225,7 @@ def train(cfg: TrainConfig) -> Path:
 
     from smelt import log as flog
     from smelt import memory
-    from smelt.rewards import get_task
+    from smelt.envs import get_env
     from smelt.rollout import RolloutEngine
 
     memory.setup(cfg.memory_limit_gb)
@@ -243,7 +244,7 @@ def train(cfg: TrainConfig) -> Path:
     optimizer = optim.Adam(learning_rate=cfg.lr)
     start_step = load_checkpoint(run_dir, model, optimizer) if cfg.resume else 0
 
-    examples = get_task(cfg.task)(cfg.n_examples, seed=cfg.seed)
+    env = get_env(cfg.task, split="train", n_examples=cfg.n_examples, seed=cfg.seed)
     engine = RolloutEngine(model, tokenizer, cfg.max_tokens, cfg.temperature, cfg.top_p)
     loss_and_grad = nn.value_and_grad(model, make_loss_fn(cfg))
     pad_id = tokenizer.eos_token_id
@@ -257,11 +258,13 @@ def train(cfg: TrainConfig) -> Path:
     for step in range(start_step, cfg.steps):
         mx.random.seed(cfg.seed * 100003 + step)
         rng = random.Random(cfg.seed + step)
-        batch = [examples[rng.randrange(len(examples))] for _ in range(cfg.batch)]
+        ep_seeds = [rng.randrange(1 << 31) for _ in range(cfg.batch)]
         t0 = time.time()
 
-        def run_step(batch=batch):
-            groups = [engine.rollout_group(p, r, group_size) for p, r in batch]
+        def run_step(ep_seeds=ep_seeds):
+            groups = [
+                engine.rollout_episode_group(env, s, group_size, cfg.max_turns) for s in ep_seeds
+            ]
             metrics = train_step(model, optimizer, loss_and_grad, groups, cfg, pad_id)
             return groups, metrics
 
@@ -277,11 +280,13 @@ def train(cfg: TrainConfig) -> Path:
         mean = sum(rewards) / n
         std = (sum((r - mean) ** 2 for r in rewards) / n) ** 0.5
         step_s = time.time() - t0
+        turns = [len(t.turn_rewards) for g in groups for t in g.trajectories]
         logger.log(
             step,
             reward_mean=mean,
             reward_std=std,
             **metrics,
+            turns_mean=sum(turns) / len(turns),
             tokens_per_s=gen_tokens / step_s,
             step_s=step_s,
             peak_gb=memory.peak_gb(),

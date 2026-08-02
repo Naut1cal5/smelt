@@ -9,12 +9,16 @@ from pathlib import Path
 def _add_train_flags(p):
     p.add_argument("--model", default="qwen3-1.7b")
     p.add_argument(
-        "--reward", dest="task", default="gsm8k", help="format | gsm8k | code | hub:<env-id>"
+        "--reward",
+        dest="task",
+        default="gsm8k",
+        help="format | gsm8k | code | code-repair | hub:<env-id>",
     )
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--group", type=int, default=4)
     p.add_argument("--batch", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=256)
+    p.add_argument("--max-turns", type=int, default=1, help="episode turn cap (multi-turn envs)")
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--kl-beta", type=float, default=0.04)
@@ -36,6 +40,7 @@ def _cfg_from(args):
         group=args.group,
         batch=args.batch,
         max_tokens=args.max_tokens,
+        max_turns=args.max_turns,
         temperature=args.temperature,
         lr=args.lr,
         kl_beta=args.kl_beta,
@@ -122,7 +127,7 @@ def run_eval(args) -> int:
     import mlx.core as mx
     from mlx.utils import tree_unflatten
 
-    from smelt.envs import as_examples, make_env
+    from smelt.envs import get_env
     from smelt.rollout import RolloutEngine
     from smelt.trainer import TrainConfig, load_model
 
@@ -131,12 +136,15 @@ def run_eval(args) -> int:
         adapter = Path(args.adapter) / "adapter.safetensors"
         model.update(tree_unflatten(list(mx.load(str(adapter)).items())))
     engine = RolloutEngine(model, tokenizer, max_tokens=args.max_tokens, temperature=0.0)
-    examples = as_examples(make_env(args.env, split="test"), args.episodes, seed=args.seed)
-    rewards = []
-    for i, (prompt, reward_fn) in enumerate(examples):
-        r = engine.rollout_group(prompt, reward_fn, group_size=1).trajectories[0].reward
-        rewards.append(r)
-        print(f"episode {i + 1}/{len(examples)}  reward={r:.3f}")
+    env = get_env(args.env, split="test")
+    rewards, turns = [], []
+    for i in range(args.episodes):
+        # same episode-seed formula as the M1 as_examples bridge, so evals stay
+        # comparable across the M2 boundary (baseline vs adapter, pre vs post M2)
+        traj = engine.rollout_episode(env, seed=args.seed * 100003 + i, max_turns=args.max_turns)
+        rewards.append(traj.reward)
+        turns.append(len(traj.turn_rewards))
+        print(f"episode {i + 1}/{args.episodes}  reward={traj.reward:.3f}")
     print(
         json.dumps(
             {
@@ -145,6 +153,7 @@ def run_eval(args) -> int:
                 "adapter": args.adapter,
                 "episodes": len(rewards),
                 "reward_mean": sum(rewards) / max(len(rewards), 1),
+                "turns_mean": sum(turns) / max(len(turns), 1),
             },
             indent=2,
         )
@@ -165,11 +174,12 @@ def main(argv=None) -> int:
     b.add_argument("--group", type=int, default=4)
     b.add_argument("--max-tokens", type=int, default=256)
     e = sub.add_parser("eval", help="held-out env eval: greedy decode, mean reward")
-    e.add_argument("--env", required=True, help="code | hub:<env-id>")
+    e.add_argument("--env", required=True, help="code | code-repair | hub:<env-id>")
     e.add_argument("--model", default="qwen3-1.7b")
     e.add_argument("--adapter", default=None, help="run dir containing adapter.safetensors")
     e.add_argument("--episodes", type=int, default=50)
     e.add_argument("--max-tokens", type=int, default=512)
+    e.add_argument("--max-turns", type=int, default=1, help="episode turn cap (multi-turn envs)")
     e.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
     if args.cmd == "train":
