@@ -26,6 +26,37 @@ class GroupRollout:
     trajectories: list[Trajectory]
 
 
+def observation_ids(tokenizer, obs: str) -> list[int]:
+    """Tokens that inject `obs` as a user message after a closed assistant turn and open
+    the next assistant turn — derived by diffing two chat-template renders, so history is
+    never re-rendered (token-in token-out). The fragment starts right AFTER the eos that
+    closed the assistant turn."""
+    marker = "␟"  # symbol-for-unit-separator: never appears in real templates
+    obs = obs.replace(marker, "")  # keep the anchor unambiguous
+    convo = [
+        {"role": "user", "content": marker},
+        {"role": "assistant", "content": marker},
+        {"role": "user", "content": obs},
+    ]
+    # tokenize=False: string renders are stable across transformers versions
+    # (tokenize=True variously returns list[int] or BatchEncoding). One render only:
+    # Qwen3-style templates are NOT append-only (the empty think block moves between
+    # the last assistant turn and the generation prompt), so we anchor on the probe
+    # marker instead of diffing two renders.
+    try:
+        full = tokenizer.apply_chat_template(
+            convo, add_generation_prompt=True, tokenize=False, enable_thinking=False
+        )
+    except TypeError:  # tokenizer without a thinking switch
+        full = tokenizer.apply_chat_template(convo, add_generation_prompt=True, tokenize=False)
+    # cut right after the eos that closes the assistant turn (the last marker's turn)
+    cut = full.index(tokenizer.eos_token, full.rindex(marker)) + len(tokenizer.eos_token)
+    frag = full[cut:]
+    if marker in frag or obs not in frag:
+        raise ValueError("cannot locate a clean observation fragment in the chat template")
+    return tokenizer.encode(frag, add_special_tokens=False)
+
+
 def _safe_reward(reward_fn, prompt: str, completion: str) -> float:
     """A throwing reward fails the trajectory (0.0, logged), never the run."""
     try:
