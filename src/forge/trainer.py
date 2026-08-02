@@ -1,0 +1,281 @@
+"""GRPO trainer: QLoRA on a 4-bit frozen base; reference = same weights with adapter scale 0."""
+
+from __future__ import annotations
+
+import mlx.core as mx
+
+# ---------------- pure math (unit-tested, model-free) ----------------
+
+
+def group_advantages(rewards: mx.array, group_size: int, eps: float = 1e-4) -> mx.array:
+    """Group-relative advantages: (r - group mean) / (group std + eps). rewards: [N]."""
+    r = rewards.reshape(-1, group_size)
+    adv = (r - r.mean(axis=1, keepdims=True)) / (r.std(axis=1, keepdims=True) + eps)
+    return adv.reshape(-1)
+
+
+def completion_mask(prompt_lens: list[int], seq_lens: list[int], width: int) -> mx.array:
+    """Mask over target positions (tokens[:, 1:]) selecting completion tokens only."""
+    pos = mx.arange(width)[None, :]
+    pl = mx.array(prompt_lens)[:, None]
+    sl = mx.array(seq_lens)[:, None]
+    return ((pos >= pl - 1) & (pos < sl - 1)).astype(mx.float32)
+
+
+def grpo_loss(new_logp, old_logp, ref_logp, advantages, mask, clip_eps: float, kl_beta: float):
+    """Token-mean clipped PG + k3 KL to reference. logp/mask: [B, T]; advantages: [B]."""
+    adv = advantages[:, None]
+    ratio = mx.exp(new_logp - old_logp)
+    pg = -mx.minimum(ratio * adv, mx.clip(ratio, 1 - clip_eps, 1 + clip_eps) * adv)
+    kl = mx.exp(ref_logp - new_logp) - (ref_logp - new_logp) - 1
+    denom = mx.maximum(mask.sum(), 1)
+    loss = ((pg + kl_beta * kl) * mask).sum() / denom
+    kl_mean = (kl * mask).sum() / denom
+    return loss, kl_mean
+
+
+# ---------------- model plumbing ----------------
+
+import hashlib
+import json
+import random
+import time
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+MODELS = {
+    "qwen3-0.6b": "mlx-community/Qwen3-0.6B-4bit",  # smoke/CI
+    "qwen3-1.7b": "mlx-community/Qwen3-1.7B-4bit",  # dev workhorse
+    "qwen3-4b": "mlx-community/Qwen3-4B-4bit",  # flagship benchmarks
+}  # 8B is SFT-only per spec; no SFT trainer in v0.1, so no 8B entry.
+
+
+@dataclass
+class TrainConfig:
+    model: str = "qwen3-1.7b"
+    task: str = "gsm8k"
+    steps: int = 100
+    group: int = 4  # G completions per prompt
+    batch: int = 2  # prompts per step
+    max_tokens: int = 256
+    temperature: float = 1.0
+    top_p: float = 1.0
+    lr: float = 1e-5  # >=2e-5 destabilized 0.6B in smoke tuning; scale-20 LoRA amplifies steps
+    kl_beta: float = 0.04
+    clip_eps: float = 0.2
+    seed: int = 0
+    grad_microbatch: int = 4  # sequences per gradient forward; bounds logits memory
+    lora_rank: int = 8
+    lora_layers: int = 16
+    grad_checkpoint: bool = True
+    checkpoint_every: int = 25
+    memory_limit_gb: float = 16.0
+    n_examples: int = 512
+    run_name: str | None = None
+    resume: str | None = None
+
+    def config_hash(self) -> str:
+        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()[:8]
+
+
+def load_model(cfg: TrainConfig):
+    from mlx_lm import load
+    from mlx_lm.tuner.utils import linear_to_lora_layers
+
+    model, tokenizer = load(MODELS.get(cfg.model, cfg.model))
+    model.freeze()
+    linear_to_lora_layers(
+        model, cfg.lora_layers, {"rank": cfg.lora_rank, "scale": 20.0, "dropout": 0.0}
+    )
+    return model, tokenizer
+
+
+@contextmanager
+def adapter_disabled(model):
+    """Free GRPO reference model: same base weights with every LoRA scale set to 0.
+
+    Scales are python floats baked into the graph at build time, so callers must
+    mx.eval() anything built inside this context before it exits.
+    """
+    from mlx_lm.tuner.lora import LoRALinear
+
+    mods = [m for _, m in model.named_modules() if isinstance(m, LoRALinear)]
+    scales = [m.scale for m in mods]
+    for m in mods:
+        m.scale = 0.0
+    try:
+        yield
+    finally:
+        for m, s in zip(mods, scales):
+            m.scale = s
+
+
+def sequence_logprobs(model, tokens: mx.array) -> mx.array:
+    """Per-token logprobs of tokens[:, 1:] under the model. fp32 softmax for stable KL.
+
+    # ponytail: full-vocab logits materialized; chunk the lm_head if flagship runs OOM.
+    """
+    logits = model(tokens[:, :-1]).astype(mx.float32)
+    logp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    return mx.take_along_axis(logp, tokens[:, 1:, None], axis=-1).squeeze(-1)
+
+
+def pad_batch(prompt_tokens: list[int], trajs, pad_id: int):
+    seqs = [prompt_tokens + t.tokens for t in trajs]
+    width = max(len(s) for s in seqs)
+    tokens = mx.array([s + [pad_id] * (width - len(s)) for s in seqs])
+    pl = len(prompt_tokens)
+    mask = completion_mask([pl] * len(seqs), [len(s) for s in seqs], width - 1)
+    old = []
+    for t in trajs:
+        row = [0.0] * (width - 1)
+        row[pl - 1 : pl - 1 + len(t.logprobs)] = t.logprobs
+        old.append(row)
+    return tokens, mx.array(old), mask
+
+
+def make_loss_fn(cfg: TrainConfig):
+    def loss_fn(model, tokens, old_lp, ref_lp, adv, mask):
+        new_lp = sequence_logprobs(model, tokens)
+        return grpo_loss(new_lp, old_lp, ref_lp, adv, mask, cfg.clip_eps, cfg.kl_beta)
+
+    return loss_fn
+
+
+def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id: int):
+    import mlx.optimizers as optim
+    from mlx.utils import tree_map
+
+    total_grads, n_micro = None, 0
+    loss_sum = kl_sum = 0.0
+    for g in groups:
+        adv_all = group_advantages(
+            mx.array([t.reward for t in g.trajectories]), len(g.trajectories)
+        )
+        for s in range(0, len(g.trajectories), cfg.grad_microbatch):
+            trajs = g.trajectories[s : s + cfg.grad_microbatch]
+            tokens, old_lp, mask = pad_batch(g.prompt_tokens, trajs, pad_id)
+            with adapter_disabled(model):
+                ref_lp = sequence_logprobs(model, tokens)
+                mx.eval(ref_lp)
+            (loss, kl), grads = loss_and_grad(
+                model, tokens, old_lp, ref_lp, adv_all[s : s + cfg.grad_microbatch], mask
+            )
+            total_grads = grads if total_grads is None else tree_map(mx.add, total_grads, grads)
+            mx.eval(total_grads)
+            loss_sum += loss.item()
+            kl_sum += kl.item()
+            n_micro += 1
+    total_grads = tree_map(lambda x: x / n_micro, total_grads)
+    total_grads, _ = optim.clip_grad_norm(total_grads, max_norm=1.0)
+    optimizer.update(model, total_grads)
+    mx.eval(model.trainable_parameters(), optimizer.state)
+    return {"loss": loss_sum / n_micro, "kl": kl_sum / n_micro}
+
+
+def save_checkpoint(run_dir: Path, model, optimizer, step: int) -> None:
+    from mlx.utils import tree_flatten
+
+    mx.save_safetensors(
+        str(run_dir / "adapter.safetensors"), dict(tree_flatten(model.trainable_parameters()))
+    )
+    try:
+        mx.save_safetensors(
+            str(run_dir / "optimizer.safetensors"), dict(tree_flatten(optimizer.state))
+        )
+    except Exception:  # noqa: BLE001, S110 — best-effort save; adapter+step always land
+        pass  # ponytail: optimizer resume is best-effort
+    (run_dir / "state.json").write_text(json.dumps({"step": step}))
+
+
+def load_checkpoint(run_dir: Path, model, optimizer) -> int:
+    from mlx.utils import tree_unflatten
+
+    model.update(tree_unflatten(list(mx.load(str(run_dir / "adapter.safetensors")).items())))
+    opt_file = run_dir / "optimizer.safetensors"
+    if opt_file.exists():
+        try:
+            optimizer.state = tree_unflatten(list(mx.load(str(opt_file)).items()))
+        except Exception:  # noqa: BLE001 — any restore failure degrades to fresh optimizer
+            print("warning: optimizer state not restorable; resuming with fresh optimizer")
+    return json.loads((run_dir / "state.json").read_text())["step"]
+
+
+def train(cfg: TrainConfig) -> Path:
+    import mlx.optimizers as optim
+    from mlx import nn
+
+    from forge import log as flog
+    from forge import memory
+    from forge.rewards import get_task
+    from forge.rollout import RolloutEngine
+
+    memory.setup(cfg.memory_limit_gb)
+    mx.random.seed(cfg.seed)
+    model, tokenizer = load_model(cfg)
+    if cfg.grad_checkpoint:
+        from mlx_lm.tuner.trainer import grad_checkpoint
+
+        grad_checkpoint(model.layers[0])
+
+    run_dir = (
+        Path(cfg.resume)
+        if cfg.resume
+        else (Path("runs") / (cfg.run_name or time.strftime("%Y%m%d-%H%M%S")))
+    )
+    optimizer = optim.Adam(learning_rate=cfg.lr)
+    start_step = load_checkpoint(run_dir, model, optimizer) if cfg.resume else 0
+
+    examples = get_task(cfg.task)(cfg.n_examples, seed=cfg.seed)
+    engine = RolloutEngine(model, tokenizer, cfg.max_tokens, cfg.temperature, cfg.top_p)
+    loss_and_grad = nn.value_and_grad(model, make_loss_fn(cfg))
+    pad_id = tokenizer.eos_token_id
+    logger = flog.RunLogger(run_dir)
+    (run_dir / "config.json").write_text(
+        json.dumps(asdict(cfg) | {"hash": cfg.config_hash()}, indent=2)
+    )
+
+    group_size = cfg.group  # may be halved once by the OOM policy, loudly
+
+    for step in range(start_step, cfg.steps):
+        mx.random.seed(cfg.seed * 100003 + step)
+        rng = random.Random(cfg.seed + step)
+        batch = [examples[rng.randrange(len(examples))] for _ in range(cfg.batch)]
+        t0 = time.time()
+
+        def run_step(batch=batch):
+            groups = [engine.rollout_group(p, r, group_size) for p, r in batch]
+            metrics = train_step(model, optimizer, loss_and_grad, groups, cfg, pad_id)
+            return groups, metrics
+
+        def shrink():
+            nonlocal group_size
+            group_size = max(2, group_size // 2)
+            print(f"!! OOM: halving group size to {group_size} for the rest of the run")
+
+        groups, metrics = memory.with_oom_retry(run_step, shrink)
+        gen_tokens = sum(len(t.tokens) for g in groups for t in g.trajectories)
+        rewards = [t.reward for g in groups for t in g.trajectories]
+        n = len(rewards)
+        mean = sum(rewards) / n
+        std = (sum((r - mean) ** 2 for r in rewards) / n) ** 0.5
+        step_s = time.time() - t0
+        logger.log(
+            step,
+            reward_mean=mean,
+            reward_std=std,
+            **metrics,
+            tokens_per_s=gen_tokens / step_s,
+            step_s=step_s,
+            peak_gb=memory.peak_gb(),
+            group=group_size,
+        )
+        if (step + 1) % cfg.checkpoint_every == 0:
+            save_checkpoint(run_dir, model, optimizer, step + 1)
+
+    save_checkpoint(run_dir, model, optimizer, cfg.steps)
+    means = [r["reward_mean"] for r in flog.read_run(run_dir)]
+    print(f"reward curve: {flog.sparkline(means)}")
+    logger.close()
+    return run_dir

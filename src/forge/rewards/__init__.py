@@ -1,0 +1,17 @@
+"""Rewards: pure functions (prompt, completion) -> float in [0, 1]."""
+
+from collections.abc import Callable
+
+RewardFn = Callable[[str, str], float]
+Example = tuple[str, RewardFn]  # (prompt, reward bound to that prompt's gold data)
+
+
+def get_task(name: str):
+    """Return examples(n, seed=...) -> list[Example] for a named task."""
+    if name == "format":
+        from forge.rewards.format import examples
+    elif name == "gsm8k":
+        from forge.rewards.gsm8k import examples
+    else:
+        raise ValueError(f"unknown task {name!r}; available: format, gsm8k")
+    return examples

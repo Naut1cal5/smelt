@@ -1,0 +1,76 @@
+"""Synchronous rollout engine. All G rollouts of a group share the prompt prefix KV cache:
+prefill once, then rewind the cache to prompt_len-1 between rollouts and re-feed one token."""
+
+import traceback
+from dataclasses import dataclass
+
+
+@dataclass
+class Trajectory:
+    tokens: list[int]  # completion token ids (incl. eos if emitted)
+    logprobs: list[float]  # gen-time logprob of each sampled token (untempered dist)
+    text: str  # decoded completion (specials stripped)
+    reward: float
+
+
+@dataclass
+class GroupRollout:
+    prompt: str
+    prompt_tokens: list[int]
+    trajectories: list[Trajectory]
+
+
+def _safe_reward(reward_fn, prompt: str, completion: str) -> float:
+    """A throwing reward fails the trajectory (0.0, logged), never the run."""
+    try:
+        return float(reward_fn(prompt, completion))
+    except Exception:  # noqa: BLE001 — spec: any reward exception fails the trajectory only
+        print(f"reward error on completion {completion[:80]!r}:\n{traceback.format_exc()}")
+        return 0.0
+
+
+class RolloutEngine:
+    def __init__(self, model, tokenizer, max_tokens=256, temperature=1.0, top_p=1.0):
+        from mlx_lm.sample_utils import make_sampler
+
+        self.model = model
+        self.tokenizer = tokenizer
+        self.max_tokens = max_tokens
+        self.sampler = make_sampler(temp=temperature, top_p=top_p)
+
+    def encode(self, prompt: str) -> list[int]:
+        messages = [{"role": "user", "content": prompt}]
+        try:
+            return self.tokenizer.apply_chat_template(
+                messages, add_generation_prompt=True, enable_thinking=False
+            )
+        except TypeError:  # tokenizer without a thinking switch
+            return self.tokenizer.apply_chat_template(messages, add_generation_prompt=True)
+
+    def rollout_group(self, prompt: str, reward_fn, group_size: int) -> GroupRollout:
+        from mlx_lm.generate import stream_generate
+        from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
+
+        ids = self.encode(prompt)
+        cache = make_prompt_cache(self.model)
+        trajectories = []
+        for i in range(group_size):
+            feed = ids if i == 0 else ids[-1:]
+            toks, lps, parts = [], [], []
+            for r in stream_generate(
+                self.model,
+                self.tokenizer,
+                prompt=feed,
+                max_tokens=self.max_tokens,
+                sampler=self.sampler,
+                prompt_cache=cache,
+            ):
+                toks.append(r.token)
+                lps.append(float(r.logprobs[r.token]))
+                parts.append(r.text)
+            completion = "".join(parts)
+            trajectories.append(
+                Trajectory(toks, lps, completion, _safe_reward(reward_fn, prompt, completion))
+            )
+            trim_prompt_cache(cache, cache[0].offset - (len(ids) - 1))
+        return GroupRollout(prompt, ids, trajectories)
