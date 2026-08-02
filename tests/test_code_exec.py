@@ -1,4 +1,4 @@
-from forge.rewards.code_exec import extract_code, make_code_reward
+from smelt.rewards.code_exec import extract_code, make_code_reward
 
 TESTS = ["assert add(2, 3) == 5", "assert add(-1, 1) == 0"]
 GOOD = "```python\ndef add(a, b):\n    return a + b\n```"

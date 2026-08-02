@@ -1,4 +1,4 @@
-"""forge CLI: train / smoke / bench."""
+"""smelt CLI: train / smoke / bench."""
 
 import argparse
 import json
@@ -24,7 +24,7 @@ def _add_train_flags(p):
 
 
 def _cfg_from(args):
-    from forge.trainer import TrainConfig
+    from smelt.trainer import TrainConfig
 
     cfg = TrainConfig(
         model=args.model,
@@ -49,8 +49,8 @@ def _cfg_from(args):
 
 
 def run_smoke() -> int:
-    from forge import log as flog
-    from forge.trainer import TrainConfig, train
+    from smelt import log as flog
+    from smelt.trainer import TrainConfig, train
 
     t0 = time.time()
     # lr/temp/kl tuned empirically on this preset: hotter lr (2e-5+) makes 0.6B collapse
@@ -83,8 +83,8 @@ def run_smoke() -> int:
 
 
 def run_bench(args) -> int:
-    from forge import log as flog
-    from forge.trainer import TrainConfig, train
+    from smelt import log as flog
+    from smelt.trainer import TrainConfig, train
 
     cfg = TrainConfig(
         model=args.model,
@@ -117,7 +117,7 @@ def run_bench(args) -> int:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
-        prog="forge", description="Agentic RL post-training on Apple Silicon"
+        prog="smelt", description="Agentic RL post-training on Apple Silicon"
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     _add_train_flags(sub.add_parser("train", help="run GRPO training"))
@@ -129,7 +129,7 @@ def main(argv=None) -> int:
     b.add_argument("--max-tokens", type=int, default=256)
     args = p.parse_args(argv)
     if args.cmd == "train":
-        from forge.trainer import train
+        from smelt.trainer import train
 
         train(_cfg_from(args))
         return 0

@@ -9,9 +9,9 @@ Example = tuple[str, RewardFn]  # (prompt, reward bound to that prompt's gold da
 def get_task(name: str):
     """Return examples(n, seed=...) -> list[Example] for a named task."""
     if name == "format":
-        from forge.rewards.format import examples
+        from smelt.rewards.format import examples
     elif name == "gsm8k":
-        from forge.rewards.gsm8k import examples
+        from smelt.rewards.gsm8k import examples
     else:
         raise ValueError(f"unknown task {name!r}; available: format, gsm8k")
     return examples

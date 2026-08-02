@@ -206,10 +206,10 @@ def train(cfg: TrainConfig) -> Path:
     import mlx.optimizers as optim
     from mlx import nn
 
-    from forge import log as flog
-    from forge import memory
-    from forge.rewards import get_task
-    from forge.rollout import RolloutEngine
+    from smelt import log as flog
+    from smelt import memory
+    from smelt.rewards import get_task
+    from smelt.rollout import RolloutEngine
 
     memory.setup(cfg.memory_limit_gb)
     mx.random.seed(cfg.seed)

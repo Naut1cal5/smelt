@@ -1,6 +1,6 @@
 import json
 
-from forge.rewards import gsm8k
+from smelt.rewards import gsm8k
 
 
 def test_norm():

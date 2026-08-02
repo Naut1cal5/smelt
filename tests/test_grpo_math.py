@@ -2,7 +2,7 @@ import math
 
 import mlx.core as mx
 
-from forge.trainer import completion_mask, group_advantages, grpo_loss
+from smelt.trainer import completion_mask, group_advantages, grpo_loss
 
 
 def test_group_advantages_golden():

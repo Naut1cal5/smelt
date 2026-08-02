@@ -6,13 +6,13 @@ import re
 import urllib.request
 from pathlib import Path
 
-from forge.rewards.format import format_reward
+from smelt.rewards.format import format_reward
 
 DATA_URL = (
     "https://raw.githubusercontent.com/openai/grade-school-math/master"
     "/grade_school_math/data/{split}.jsonl"
 )
-CACHE_DIR = Path.home() / ".cache" / "forge-mlx" / "gsm8k"
+CACHE_DIR = Path.home() / ".cache" / "smelt" / "gsm8k"
 PROMPT = "{q}\n\nThink step by step, then give only the final number inside <answer></answer> tags."
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
 

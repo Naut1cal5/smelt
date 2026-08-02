@@ -1,4 +1,4 @@
-# forge-mlx
+# smelt
 
 **Multi-turn, environment-in-the-loop agentic RL post-training for MLX / Apple Silicon.**
 The verl for Mac: plug a tool-use environment into a GRPO loop and specialize a 1.5–4B
@@ -36,10 +36,10 @@ Overnight specialization on consumer hardware, not SOTA-chasing.
 
 ```bash
 uv sync
-uv run forge smoke                  # 20 GRPO steps on 0.6B, <1 min, asserts reward slope > 0
-uv run forge train --reward gsm8k --model qwen3-1.7b --steps 300 --run-name overnight-1.7b
-uv run forge train --reward gsm8k --polite   # daytime: 8GB cap, smaller batches
-uv run forge bench --model qwen3-1.7b        # honest tokens/s, step time, peak memory
+uv run smelt smoke                  # 20 GRPO steps on 0.6B, <1 min, asserts reward slope > 0
+uv run smelt train --reward gsm8k --model qwen3-1.7b --steps 300 --run-name overnight-1.7b
+uv run smelt train --reward gsm8k --polite   # daytime: 8GB cap, smaller batches
+uv run smelt bench --model qwen3-1.7b        # honest tokens/s, step time, peak memory
 ```
 
 Models download to `~/.cache/huggingface` (never into this repo). Runs log to
@@ -58,7 +58,7 @@ Models download to `~/.cache/huggingface` (never into this repo). Runs log to
 
 Honest constraints: rollouts dominate wall-clock (runs are overnight-scale by design);
 the code sandbox is process-level isolation, not a jail; 0.6B collapses if you train it
-hot (the defaults exist for a reason — see smoke tuning notes in `src/forge/cli.py`).
+hot (the defaults exist for a reason — see smoke tuning notes in `src/smelt/cli.py`).
 
 ## Roadmap
 

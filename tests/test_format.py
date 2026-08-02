@@ -1,4 +1,4 @@
-from forge.rewards.format import examples, format_reward
+from smelt.rewards.format import examples, format_reward
 
 
 def test_full_credit():

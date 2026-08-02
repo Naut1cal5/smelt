@@ -1,7 +1,7 @@
 import pytest
 
-from forge import log as flog
-from forge import memory
+from smelt import log as flog
+from smelt import memory
 
 
 def test_jsonl_roundtrip(tmp_path):

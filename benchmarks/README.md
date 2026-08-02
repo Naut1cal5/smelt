@@ -2,16 +2,16 @@
 
 Reproducible protocol. Every number here was measured on the reference machine (M4 Pro
 MacBook Pro, 24GB unified memory, macOS 25.5) with the pinned `uv.lock` — or is explicitly
-marked pending. No cherry-picking: `forge bench` prints what it prints.
+marked pending. No cherry-picking: `smelt bench` prints what it prints.
 
 ## Protocol
 
 Throughput (format task, group 4, 256 max tokens, temp 1.0, seed 0):
 
 ```bash
-uv run forge bench --model qwen3-0.6b --steps 5
-uv run forge bench --model qwen3-1.7b --steps 5
-uv run forge bench --model qwen3-4b --steps 5
+uv run smelt bench --model qwen3-0.6b --steps 5
+uv run smelt bench --model qwen3-1.7b --steps 5
+uv run smelt bench --model qwen3-4b --steps 5
 ```
 
 Reported: rollout `tokens_per_s`, `step_s` wall-clock (steady steps, warmup dropped),
@@ -26,12 +26,12 @@ Reported: rollout `tokens_per_s`, `step_s` wall-clock (steady steps, warmup drop
 | flagship | Qwen3-4B 4-bit | *pending* | *pending* | *pending* |
 
 Smoke gate (20 GRPO steps, 0.6B, format reward, seed 7): reward slope **+0.0118**,
-peak **1.65 GB**, wall **29 s**. Reproduce with `uv run forge smoke`.
+peak **1.65 GB**, wall **29 s**. Reproduce with `uv run smelt smoke`.
 
 ## Overnight flagship run (pending)
 
 ```bash
-uv run forge train --model qwen3-4b --reward gsm8k --steps 300 --group 8 \
+uv run smelt train --model qwen3-4b --reward gsm8k --steps 300 --group 8 \
   --max-tokens 512 --run-name overnight-4b
 uv run --extra plot python benchmarks/plot.py runs/overnight-4b
 ```
@@ -51,5 +51,5 @@ uvx --from mlx-lm-lora mlx_lm_lora.train --model mlx-community/Qwen3-1.7B-4bit \
 
 Numbers to fill after a matched run: tokens/s and step wall-clock at 1.7B, group 4,
 256 max tokens. What mlx-lm-lora cannot express at any speed: environment-in-the-loop
-rewards (M1) and multi-turn credit assignment (M2) — that gap is the point of forge-mlx,
+rewards (M1) and multi-turn credit assignment (M2) — that gap is the point of smelt,
 and it is architectural, not a benchmark delta.
