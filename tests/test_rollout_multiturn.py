@@ -56,3 +56,51 @@ def test_incremental_stream_matches_full_render(tok):
         gen=True,
     )
     assert _norm(tok, incremental) == _norm(tok, full)
+
+
+class EchoEnv:
+    """Two-turn scripted env: rewards 0.25 then 1.0; obs injected between turns."""
+
+    def reset(self, seed: int) -> str:
+        self.turn = 0
+        return "Say the word apple."
+
+    def step(self, action: str):
+        self.turn += 1
+        if self.turn == 1:
+            return "Now say banana.", 0.25, False
+        return "", 1.0, True
+
+
+@pytest.mark.slow
+def test_rollout_episode_two_turns():
+    from mlx_lm import load
+
+    from smelt.rollout import RolloutEngine
+
+    model, tokenizer = load(TOK_ID)
+    engine = RolloutEngine(model, tokenizer, max_tokens=32, temperature=0.0)
+    traj = engine.rollout_episode(EchoEnv(), seed=0, max_turns=3)
+    assert traj.turn_rewards == [0.25, 1.0]
+    assert traj.reward == 1.25
+    n = len(traj.tokens)
+    assert len(traj.logprobs) == len(traj.action_mask) == len(traj.turn_ids) == n
+    assert 0 in traj.action_mask and 1 in traj.action_mask
+    obs_text = tokenizer.decode([t for t, m in zip(traj.tokens, traj.action_mask) if m == 0])
+    assert "Now say banana." in obs_text  # obs injected, masked
+    assert all(b >= a for a, b in zip(traj.turn_ids, traj.turn_ids[1:]))  # nondecreasing
+    assert all(lp == 0.0 for lp, m in zip(traj.logprobs, traj.action_mask) if m == 0)
+
+
+@pytest.mark.slow
+def test_rollout_episode_group_shares_prompt_and_seed():
+    from mlx_lm import load
+
+    from smelt.rollout import RolloutEngine
+
+    model, tokenizer = load(TOK_ID)
+    engine = RolloutEngine(model, tokenizer, max_tokens=16, temperature=1.0)
+    group = engine.rollout_episode_group(EchoEnv(), seed=3, group_size=2, max_turns=2)
+    assert len(group.trajectories) == 2
+    assert group.prompt == "Say the word apple."
+    assert all(len(t.turn_rewards) >= 1 for t in group.trajectories)
