@@ -3,15 +3,13 @@
 from smelt.envs.hub import HubEnv
 
 
-class Score:
-    def __init__(self, reward):
-        self.reward = reward
-
-
 class FakeRubric:
-    async def score_rollout(self, prompt, completion, answer, state, task, info):
-        text = completion if isinstance(completion, str) else completion[-1]["content"]
-        return Score(float(answer in text))
+    """Mirrors verifiers 0.2.1: score_rollout(state) mutates state['reward']."""
+
+    async def score_rollout(self, state):
+        c = state["completion"]
+        text = c if isinstance(c, str) else c[-1]["content"]
+        state["reward"] = float(state["answer"] in text)
 
 
 class FakeVerifiersEnv:

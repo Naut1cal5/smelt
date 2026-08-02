@@ -1,8 +1,9 @@
 """Adapter: verifiers-style Environments (Prime Intellect Environments Hub) -> smelt Env.
 
-Duck-typed against `verifiers.Environment`: needs `.dataset` (rows with question/prompt
-and answer/info) and `.rubric.score_rollout(...)` (async). Install: `uv pip install
-'smelt[hub]'` plus the env package itself (`prime env install owner/name`).
+Duck-typed against `verifiers.Environment` (probed on verifiers 0.2.1): needs `.dataset`
+(rows with question/prompt and answer/info) and async `.rubric.score_rollout(state)`,
+which reads state["prompt"/"completion"/"answer"/"info"] and writes state["reward"].
+Install: `uv pip install 'smelt[hub]'` plus the env package (`prime env install owner/name`).
 """
 
 import asyncio
@@ -33,17 +34,15 @@ class HubEnv:
         completion: str | list = [{"role": "assistant", "content": action}]
         if getattr(self.venv, "message_type", "chat") == "completion":
             completion = action
-        score = asyncio.run(
-            self.venv.rubric.score_rollout(
-                prompt=row.get("prompt") or row.get("question", ""),
-                completion=completion,
-                answer=row.get("answer", ""),
-                state={},
-                task=row.get("task", "default"),
-                info=row.get("info", {}),
-            )
-        )
-        return "", float(score.reward), True
+        state = {  # plain dict satisfies Rubric.score_objects; avoids importing verifiers here
+            "prompt": row.get("prompt") or [{"role": "user", "content": row.get("question", "")}],
+            "completion": completion,
+            "answer": row.get("answer", ""),
+            "info": row.get("info", {}),
+            "trajectory": [],  # verifiers' weight-0 num_turns metric reads this
+        }
+        asyncio.run(self.venv.rubric.score_rollout(state))
+        return "", float(state["reward"]), True
 
 
 def load_hub_env(env_id: str, **kwargs):
