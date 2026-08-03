@@ -205,6 +205,43 @@ claim is 1-for-2. More seeds are the only cure. Raw logs:
 `runs/repair-m3-soak/log.jsonl`, `runs/eval-repair-m3-soak.log`,
 `runs/eval-code-m3-soak.log`.
 
+## 3-seed effect-size distribution (2026-08-03)
+
+The cure, administered: seeds 1/2/3 × **100 steps** (chosen on the plateau-by-step-15
+hypothesis), same repair config at G=4, each evaluated on the same 50 held-out episodes.
+All five runs to date:
+
+| Run | Steps | Repair (base 0.540) | Δ | One-shot (base 0.487) | Δ |
+|---|---|---|---|---|---|
+| `repair-overnight` (seed 0, sequential) | 300 | 0.693 | +0.153 | 0.593 | +0.107 |
+| `repair-m3-soak` (seed 0, batched) | 300 | 0.587 | +0.047 | 0.493 | +0.007 |
+| `repair-seed1` | 100 | 0.520 | −0.020 | 0.527 | +0.040 |
+| `repair-seed2` | 100 | 0.693 | +0.153 | 0.540 | +0.053 |
+| `repair-seed3` | 100 | 0.533 | −0.007 | 0.520 | +0.033 |
+
+Two honest findings that invert the story the first two runs told:
+
+1. **The trained-task gain is high-variance and unreliable**: Δ ∈ {−0.020, −0.007, +0.047,
+   +0.153, +0.153}, mean +0.065, median +0.047 — two big winners, three ≈ zero. At 100
+   steps the median is ≈ 0, so the headline +0.153 is a best-case draw, not the expected
+   value of an overnight.
+2. **The transfer gain is small but *consistent***: Δ ∈ {+0.007, +0.033, +0.040, +0.053,
+   +0.107}, mean +0.048, **positive in 5 of 5 runs** (one-sided sign test p ≈ 0.03). The
+   effect the soak replication appeared to kill is actually the more dependable one —
+   repair training reliably buys a few points of one-shot ability, and occasionally a lot
+   of repair ability.
+
+Caveats: the 100-vs-300-step confound is real — both 300-step runs beat two of three
+100-step runs on the trained task, which *weakens* the plateau hypothesis (held-out gains
+may keep accruing after the training-reward curve flattens). `ratio_max` (new diagnostic)
+stayed ≤ ~2 throughout all three runs — loss spikes are advantage-magnitude artifacts,
+not ratio explosions. Peaks 12.22/12.29/12.10 GB.
+
+**Decision-gate outcome** (set before the experiment): the repair gain does not reliably
+clear +0.05, so the next investment is the task/reward signal (harder envs, curriculum,
+the hardened reward layer), not engine surgery. Raw: `runs/repair-seed{1,2,3}/log.jsonl`,
+`runs/eval-{repair,code}-seed{1,2,3}.log`.
+
 ## Zero-copy shared weights — measured (2026-08-03)
 
 One 4-bit weight buffer serves rollout policy, trainer base, and GRPO reference

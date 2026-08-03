@@ -98,10 +98,11 @@ Two findings worth the ink:
 2. **The adapter extracts ~2× more value from test feedback**: the repair-minus-one-shot
    gap grew from 0.053 (base) to 0.100 (adapter).
 
-Replication status, stated plainly: a second identical-config run (through the batched
-engine, so a different sampled trajectory) reproduced the trained-task gain in direction
-but not size (0.540 → 0.587) and did not reproduce the one-shot transfer (0.487 → 0.493).
-Treat the headline as the better half of two runs pending more seeds — details in
+Replication status across five runs (two 300-step, three seeded 100-step), stated
+plainly: the trained-task gain is real but high-variance — Δ ∈ {−0.02, −0.01, +0.05,
++0.15, +0.15}, median +0.047 — so the headline is a best-case draw, not the expected
+value. The *transfer* gain is smaller but consistent: positive in 5 of 5 runs
+(mean +0.048). Full distribution, caveats, and the step-count confound in
 [benchmarks/](benchmarks/README.md).
 
 **Engine throughput** (batched vs sequential rollouts, greedy, identical prompts):
