@@ -253,8 +253,8 @@ generate-ahead schemes buy nothing — the honest reasoning is in the
 
 ```python
 class Env(Protocol):
-    def reset(self, seed: int) -> str: ...                      # initial observation (the prompt)
-    def step(self, action: str) -> tuple[str, float, bool]: ... # (observation, reward, done)
+    def reset(self, seed: int) -> str: ...  # initial observation (the prompt)
+    def step(self, action: str) -> tuple[str, float, bool]: ...  # (observation, reward, done)
 ```
 
 The contract that makes this work with GRPO: **`reset(seed)` is deterministic in the
@@ -295,22 +295,23 @@ reward* can train a specialist:
 ```python
 import random, re
 
+
 class GuessEnv:
     """Two-observation guessing game: the env feeds back high/low."""
 
     def reset(self, seed: int) -> str:
-        self.target = random.Random(seed).randrange(100)   # deterministic in seed!
+        self.target = random.Random(seed).randrange(100)  # deterministic in seed!
         return "Guess the integer in [0, 99]. Reply with just a number."
 
     def step(self, action: str) -> tuple[str, float, bool]:
         m = re.search(r"-?\d+", action)
         if not m:
-            return "", 0.0, True                            # unparseable → episode over
+            return "", 0.0, True  # unparseable → episode over
         guess = int(m.group())
         if guess == self.target:
             return "", 1.0, True
         hint = "high" if guess > self.target else "low"
-        return f"Too {hint}. Guess again.", 0.0, False      # obs, reward, not done
+        return f"Too {hint}. Guess again.", 0.0, False  # obs, reward, not done
 ```
 
 Register it in `make_env` (`src/smelt/envs/__init__.py`) — one `if name == "guess":`
@@ -336,6 +337,16 @@ adversarial cases** — the reward-hacking tests are the test suite. The code sa
 
 Stated honestly: this is process-level isolation, not a security jail (no
 filesystem/network namespace).
+
+On top of the base sandbox, **`smelt.rewards.hardened`** adds an opt-in hack-resistance
+layer as composable pure functions: **honeypot assertions** (each `assert f(x) == C`
+re-run with `C` perturbed — an always-True `__eq__` passes the trap and scores 0),
+**tamper probes** (builtin identities snapshotted before the solution imports, re-checked
+after the test runs), **side-effect checks** (workdir diff), and a nonce-keyed report fed
+to the child via stdin so it never appears in `ps`. `make_hardened_code_reward(tests)`
+bundles all of it as a hard gate over the pass fraction; `gate`/`weighted` compose custom
+stacks. Threat model, API, and honest scope limits:
+[docs/rewards-hardening.md](docs/rewards-hardening.md).
 
 ## Memory, reproducibility, logging
 
@@ -393,14 +404,16 @@ through; the tier names are pinned defaults.
 ## Tests
 
 ```bash
-uv run pytest -m "not slow"   # 74 tests, seconds, no model loads
+uv run pytest -m "not slow"   # 103 tests, seconds, no model loads
 uv run pytest                 # +4 slow: real 0.6B episodes incl. batched/sequential equivalence
 ```
 
 Covered: GRPO math against hand-computed tensors (return-to-go advantages, masking,
 clipped loss), batched-decode bookkeeping and KV-cache tile/slice surgery,
 batched-vs-sequential **token-exact equivalence** (single- and multi-turn), reward fns
-incl. adversarial sandbox cases, concurrent sandbox isolation, chat-template round-trip,
+incl. adversarial sandbox cases (equality subversion, harness forgery/patching, file
+droppers — see the [hardened reward layer](docs/rewards-hardening.md)), concurrent
+sandbox isolation, chat-template round-trip,
 repair-feedback redaction, MBPP split hygiene, hub adapter against a verifiers-shaped
 fake, OOM retry policy, JSONL round-trip.
 

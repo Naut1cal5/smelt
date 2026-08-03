@@ -13,9 +13,9 @@ ADD_OK = "def add(a, b):\n    return a + b\n"
 TESTS = ["assert add(2, 3) == 5", "assert add(-1, 1) == 0"]
 GOOD = "```python\ndef add(a, b):\n    return a + b\n```"
 
-ONE = lambda p, c: 1.0  # noqa: E731
-ZERO = lambda p, c: 0.0  # noqa: E731
-HALF = lambda p, c: 0.5  # noqa: E731
+ONE = lambda p, c: 1.0
+ZERO = lambda p, c: 0.0
+HALF = lambda p, c: 0.5
 
 
 def test_gate_all_checks_pass():
