@@ -85,6 +85,50 @@ tests → fix) gives the policy a trainable skill the base model demonstrably la
 of re-weighting one-shot sampling. Raw logs: `runs/eval-code-baseline.log`,
 `runs/eval-code-adapter.log`, `runs/code-overnight/log.jsonl`.
 
+## Overnight run — 1.7B multi-turn code-repair, held-out before/after (2026-08-02→03, seed 0)
+
+First **multi-turn** specialization experiment (M2 machinery): propose → first failing test +
+redacted traceback → fix, up to 3 turns, per-turn reward = pass-fraction delta.
+
+```bash
+uv run smelt eval  --env code-repair --model qwen3-1.7b --episodes 50 --max-turns 3   # before
+uv run smelt train --reward code-repair --model qwen3-1.7b --max-turns 3 \
+                   --max-tokens 512 --steps 300 --grad-microbatch 2 \
+                   --run-name repair-overnight                                        # 300 steps
+uv run smelt eval  --env code-repair --model qwen3-1.7b --episodes 50 --max-turns 3 \
+                   --adapter runs/repair-overnight                                    # after
+uv run smelt eval  --env code --model qwen3-1.7b --episodes 50 \
+                   --adapter runs/repair-overnight                                    # transfer
+```
+
+Training measured: **300 steps in 5.61 h**, mean 67.5 s/step, mean rollout 83.9 tok/s, peak
+**12.30 GB** (16 GB budget; `--grad-microbatch 2`). Sampled training reward rose from 0.463
+(first-10 mean) to a ~0.61 plateau by ~step 15 and stayed flat thereafter (whole-run slope
+≈ 0) — the interesting movement happened on held-out episodes, not the training curve.
+
+Held-out results (same 50 test-split episodes, seeds `0..49`, greedy):
+
+| | reward mean (50 eps) | fully solved | turns mean |
+|---|---|---|---|
+| repair 3-turn, base | **0.540** | 24/50 | 2.10 |
+| repair 3-turn, + adapter | **0.693** | 30/50 | 1.94 |
+| one-shot, base (M1 protocol) | **0.487** | 21/50 | 1 |
+| one-shot, + repair adapter | **0.593** | 25/50 | 1 |
+
+Per-episode (repair): 12 improved, 2 regressed, 36 unchanged. Per-episode (one-shot
+transfer): 11 improved, 3 regressed, 36 unchanged.
+
+**Honest finding — first positive transfer.** Multi-turn repair training moved held-out
+capability (+0.153 on the trained task), where single-turn training on the *same problems*
+moved nothing (0.487 → 0.480 above). And it decomposes: the repair adapter is also better
+one-shot (+0.107 — repair training improved proposals, which single-turn GRPO failed to do),
+*and* it extracts roughly twice the value from test feedback (repair-minus-one-shot gap:
+base 0.053 → adapter 0.100). Caveats stated plainly: one seed, one model tier, 50 episodes,
+greedy-only eval, MBPP only; the training-reward plateau by step ~15 suggests a shorter run
+might buy most of this — untested. Raw logs: `runs/eval-repair-baseline.log`,
+`runs/eval-repair-adapter.log`, `runs/eval-code-repair-adapter.log`,
+`runs/repair-overnight/log.jsonl`.
+
 ## v0.1 success criteria scorecard
 
 1. `smelt smoke` green < 5 min — **yes** (29 s).

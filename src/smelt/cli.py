@@ -19,6 +19,12 @@ def _add_train_flags(p):
     p.add_argument("--batch", type=int, default=2)
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--max-turns", type=int, default=1, help="episode turn cap (multi-turn envs)")
+    p.add_argument(
+        "--grad-microbatch",
+        type=int,
+        default=4,
+        help="sequences per gradient forward; bounds logits memory",
+    )
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--kl-beta", type=float, default=0.04)
@@ -41,6 +47,7 @@ def _cfg_from(args):
         batch=args.batch,
         max_tokens=args.max_tokens,
         max_turns=args.max_turns,
+        grad_microbatch=args.grad_microbatch,
         temperature=args.temperature,
         lr=args.lr,
         kl_beta=args.kl_beta,
@@ -52,7 +59,7 @@ def _cfg_from(args):
         cfg.memory_limit_gb = 8.0
         cfg.group = min(cfg.group, 4)
         cfg.batch = 1
-        cfg.grad_microbatch = 2
+        cfg.grad_microbatch = min(cfg.grad_microbatch, 2)  # cap, don't clobber an explicit lower value
     return cfg
 
 
