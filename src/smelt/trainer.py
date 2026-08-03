@@ -265,7 +265,13 @@ def train(cfg: TrainConfig) -> Path:
             groups = [
                 engine.rollout_episode_group(env, s, group_size, cfg.max_turns) for s in ep_seeds
             ]
+            tg = time.time()
             metrics = train_step(model, optimizer, loss_and_grad, groups, cfg, pad_id)
+            metrics |= {
+                "decode_s": sum(g.decode_s for g in groups),
+                "env_s": sum(g.env_s for g in groups),
+                "grad_s": time.time() - tg,
+            }
             return groups, metrics
 
         def shrink():

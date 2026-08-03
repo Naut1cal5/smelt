@@ -1,6 +1,7 @@
 """Synchronous rollout engine. All G rollouts of a group share the prompt prefix KV cache:
 prefill once, then rewind the cache to prompt_len-1 between rollouts and re-feed one token."""
 
+import time
 import traceback
 from dataclasses import dataclass
 
@@ -24,6 +25,8 @@ class GroupRollout:
     prompt: str
     prompt_tokens: list[int]
     trajectories: list[Trajectory]
+    decode_s: float = 0.0  # wall spent generating tokens (GPU)
+    env_s: float = 0.0  # wall spent in env.step (CPU sandboxes)
 
 
 def observation_ids(tokenizer, obs: str) -> list[int]:
@@ -75,6 +78,7 @@ class RolloutEngine:
         self.tokenizer = tokenizer
         self.max_tokens = max_tokens
         self.sampler = make_sampler(temp=temperature, top_p=top_p)
+        self._decode_s = self._env_s = 0.0
 
     def encode(self, prompt: str) -> list[int]:
         messages = [{"role": "user", "content": prompt}]
@@ -109,6 +113,7 @@ class RolloutEngine:
         texts: list[str] = []
         for turn in range(max_turns):
             gen_toks, gen_lps, parts = [], [], []
+            t0 = time.perf_counter()
             for r in stream_generate(
                 self.model,
                 self.tokenizer,
@@ -120,6 +125,7 @@ class RolloutEngine:
                 gen_toks.append(r.token)
                 gen_lps.append(float(r.logprobs[r.token]))
                 parts.append(r.text)
+            self._decode_s += time.perf_counter() - t0
             if not gen_toks:  # degenerate; nothing sampled — end the episode honestly
                 break
             action = "".join(parts)
@@ -128,7 +134,9 @@ class RolloutEngine:
             amask += [1] * len(gen_toks)
             tids += [turn] * len(gen_toks)
             texts.append(action)
+            t0 = time.perf_counter()
             obs, rew, done = _safe_step(env, action)
+            self._env_s += time.perf_counter() - t0
             rewards.append(rew)
             if done or turn == max_turns - 1:
                 break
@@ -154,10 +162,11 @@ class RolloutEngine:
         ids = self.encode(prompt)
         cache = make_prompt_cache(self.model)
         trajectories = []
+        self._decode_s = self._env_s = 0.0
         for i in range(group_size):
             obs = env.reset(seed)  # re-arm env state for this episode
             assert obs == prompt, "Env.reset(seed) must be deterministic in seed"
             feed = ids if i == 0 else ids[-1:]
             trajectories.append(self._episode(env, feed, cache, max_turns))
             trim_prompt_cache(cache, cache[0].offset - (len(ids) - 1))
-        return GroupRollout(prompt, ids, trajectories)
+        return GroupRollout(prompt, ids, trajectories, self._decode_s, self._env_s)

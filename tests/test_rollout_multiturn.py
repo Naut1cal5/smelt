@@ -104,3 +104,12 @@ def test_rollout_episode_group_shares_prompt_and_seed():
     assert len(group.trajectories) == 2
     assert group.prompt == "Say the word apple."
     assert all(len(t.turn_rewards) >= 1 for t in group.trajectories)
+    assert group.decode_s > 0.0
+    assert group.env_s >= 0.0  # EchoEnv is ~instant but must be counted
+
+
+def test_group_rollout_timing_defaults():
+    from smelt.rollout import GroupRollout
+
+    g = GroupRollout(prompt="p", prompt_tokens=[1], trajectories=[])
+    assert g.decode_s == 0.0 and g.env_s == 0.0
