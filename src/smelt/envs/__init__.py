@@ -1,12 +1,11 @@
-"""Environments (M1): episodic reset/step protocol over the v0.1 reward-fn trainer.
+"""Environments (M2): episodic reset/step protocol, trained via multi-turn rollouts.
 
-Single-turn envs train today via `as_examples` (each example's reward fn replays the
-episode by seed). Multi-turn rollouts, observation masking, per-turn credit: M2.
+Every task is an Env. Reward-fn tasks (format, gsm8k) wrap as single-turn FnEnvs; real
+envs (code, code-repair, hub:*) implement the protocol directly. One factory: get_env.
 """
 
+import random
 from typing import Protocol
-
-from smelt.rewards import Example
 
 
 class Env(Protocol):
@@ -22,35 +21,44 @@ class Env(Protocol):
         ...
 
 
+class FnEnv:
+    """Single-turn env over (prompt, reward_fn) examples — runs v0.1 reward-fn tasks
+    (format, gsm8k) through the one episode path."""
+
+    def __init__(self, examples):
+        self.examples = examples
+
+    def reset(self, seed: int) -> str:
+        self._prompt, self._reward = self.examples[
+            random.Random(seed).randrange(len(self.examples))
+        ]
+        return self._prompt
+
+    def step(self, action: str) -> tuple[str, float, bool]:
+        return "", self._reward(self._prompt, action), True
+
+
 def make_env(name: str, split: str = "train") -> Env:
     if name == "code":
         from smelt.envs.code import CodeEnv
 
         return CodeEnv(split=split)
+    if name == "code-repair":
+        from smelt.envs.code import CodeRepairEnv
+
+        return CodeRepairEnv(split=split)
     if name.startswith("hub:"):
         from smelt.envs.hub import load_hub_env
 
         return load_hub_env(name[4:])
-    raise ValueError(f"unknown env {name!r}; available: code, hub:<env-id>")
+    raise ValueError(f"unknown env {name!r}; available: code, code-repair, hub:<env-id>")
 
 
-def as_examples(env: Env, n: int, seed: int = 0) -> list[Example]:
-    """Bridge a single-turn Env into (prompt, reward_fn) examples for the v0.1 trainer.
+def get_env(name: str, *, split: str = "train", n_examples: int = 512, seed: int = 0) -> Env:
+    """One factory for every task: reward-fn tasks wrap as single-turn envs; env names
+    route to make_env. n_examples/seed only apply to reward-fn tasks."""
+    if name in ("format", "gsm8k"):
+        from smelt.rewards import get_task
 
-    # ponytail: a multi-turn env raises per-trajectory (reward 0, logged loudly by
-    # _safe_reward) instead of failing fast at build time — probing done at build
-    # would cost a real step per example. M2 replaces this bridge entirely.
-    """
-    out = []
-    for i in range(n):
-        ep = seed * 100003 + i
-
-        def reward(prompt: str, completion: str, _ep: int = ep) -> float:
-            env.reset(seed=_ep)  # replay the episode this example was built from
-            _obs, r, done = env.step(completion)
-            if not done:
-                raise ValueError("multi-turn episode; multi-turn training lands in M2")
-            return r
-
-        out.append((env.reset(seed=ep), reward))
-    return out
+        return FnEnv(get_task(name)(n_examples, seed=seed))
+    return make_env(name, split=split)

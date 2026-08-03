@@ -7,24 +7,30 @@ import mlx.core as mx
 # ---------------- pure math (unit-tested, model-free) ----------------
 
 
-def group_advantages(rewards: mx.array, group_size: int, eps: float = 1e-4) -> mx.array:
-    """Group-relative advantages: (r - group mean) / (group std + eps). rewards: [N]."""
-    r = rewards.reshape(-1, group_size)
-    adv = (r - r.mean(axis=1, keepdims=True)) / (r.std(axis=1, keepdims=True) + eps)
-    return adv.reshape(-1)
+def token_advantages(
+    turn_rewards: list[float],
+    turn_ids: list[int],
+    group_mean: float,
+    group_std: float,
+    eps: float = 1e-4,
+) -> list[float]:
+    """Per-token advantage: group-normalized return-to-go of the token's turn.
 
-
-def completion_mask(prompt_lens: list[int], seq_lens: list[int], width: int) -> mx.array:
-    """Mask over target positions (tokens[:, 1:]) selecting completion tokens only."""
-    pos = mx.arange(width)[None, :]
-    pl = mx.array(prompt_lens)[:, None]
-    sl = mx.array(seq_lens)[:, None]
-    return ((pos >= pl - 1) & (pos < sl - 1)).astype(mx.float32)
+    group_mean/std are over the group's episode returns. Terminal-only rewards make
+    every turn's return-to-go equal the episode return, so this reduces exactly to
+    the v0.1 GRPO broadcast. # ponytail: episode-level baseline for every turn;
+    turn-indexed baselines only if a dense-reward env shows early/late imbalance.
+    """
+    rtg, acc = [0.0] * len(turn_rewards), 0.0
+    for t in range(len(turn_rewards) - 1, -1, -1):
+        acc += turn_rewards[t]
+        rtg[t] = acc
+    return [(rtg[t] - group_mean) / (group_std + eps) for t in turn_ids]
 
 
 def grpo_loss(new_logp, old_logp, ref_logp, advantages, mask, clip_eps: float, kl_beta: float):
-    """Token-mean clipped PG + k3 KL to reference. logp/mask: [B, T]; advantages: [B]."""
-    adv = advantages[:, None]
+    """Token-mean clipped PG + k3 KL to reference. logp/mask/advantages: [B, T]."""
+    adv = advantages  # per-token; constant rows reproduce the v0.1 broadcast
     ratio = mx.exp(new_logp - old_logp)
     pg = -mx.minimum(ratio * adv, mx.clip(ratio, 1 - clip_eps, 1 + clip_eps) * adv)
     kl = mx.exp(ref_logp - new_logp) - (ref_logp - new_logp) - 1
@@ -58,7 +64,8 @@ class TrainConfig:
     steps: int = 100
     group: int = 4  # G completions per prompt
     batch: int = 2  # prompts per step
-    max_tokens: int = 256
+    max_tokens: int = 256  # per-turn generation cap
+    max_turns: int = 1  # episode turn cap; >1 enables multi-turn envs (M2)
     temperature: float = 1.0
     top_p: float = 1.0
     lr: float = 1e-5  # >=2e-5 destabilized 0.6B in smoke tuning; scale-20 LoRA amplifies steps
@@ -121,18 +128,27 @@ def sequence_logprobs(model, tokens: mx.array) -> mx.array:
     return mx.take_along_axis(logp, tokens[:, 1:, None], axis=-1).squeeze(-1)
 
 
-def pad_batch(prompt_tokens: list[int], trajs, pad_id: int):
+def pad_batch(prompt_tokens: list[int], trajs, pad_id: int, advantages: list[list[float]]):
+    """Pad a group slice to a [B, W] token batch; per-target-position old-logprob, train
+    mask, and advantage rows come from each trajectory's own action_mask/turn structure.
+    Completion token j (seq index pl+j) is predicted at target position pl-1+j."""
     seqs = [prompt_tokens + t.tokens for t in trajs]
     width = max(len(s) for s in seqs)
     tokens = mx.array([s + [pad_id] * (width - len(s)) for s in seqs])
     pl = len(prompt_tokens)
-    mask = completion_mask([pl] * len(seqs), [len(s) for s in seqs], width - 1)
-    old = []
-    for t in trajs:
-        row = [0.0] * (width - 1)
-        row[pl - 1 : pl - 1 + len(t.logprobs)] = t.logprobs
-        old.append(row)
-    return tokens, mx.array(old), mask
+    old_rows, mask_rows, adv_rows = [], [], []
+    for t, adv in zip(trajs, advantages):
+        old = [0.0] * (width - 1)
+        m = [0.0] * (width - 1)
+        a = [0.0] * (width - 1)
+        for j, (am, lp, ad) in enumerate(zip(t.action_mask, t.logprobs, adv)):
+            old[pl - 1 + j] = lp
+            m[pl - 1 + j] = float(am)
+            a[pl - 1 + j] = ad
+        old_rows.append(old)
+        mask_rows.append(m)
+        adv_rows.append(a)
+    return tokens, mx.array(old_rows), mx.array(mask_rows), mx.array(adv_rows)
 
 
 def make_loss_fn(cfg: TrainConfig):
@@ -150,18 +166,19 @@ def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id
     total_grads, n_micro = None, 0
     loss_sum = kl_sum = 0.0
     for g in groups:
-        adv_all = group_advantages(
-            mx.array([t.reward for t in g.trajectories]), len(g.trajectories)
-        )
+        returns = [t.reward for t in g.trajectories]
+        gmean = sum(returns) / len(returns)
+        gstd = (sum((r - gmean) ** 2 for r in returns) / len(returns)) ** 0.5
+        advs = [token_advantages(t.turn_rewards, t.turn_ids, gmean, gstd) for t in g.trajectories]
         for s in range(0, len(g.trajectories), cfg.grad_microbatch):
             trajs = g.trajectories[s : s + cfg.grad_microbatch]
-            tokens, old_lp, mask = pad_batch(g.prompt_tokens, trajs, pad_id)
+            tokens, old_lp, mask, adv = pad_batch(
+                g.prompt_tokens, trajs, pad_id, advs[s : s + cfg.grad_microbatch]
+            )
             with adapter_disabled(model):
                 ref_lp = sequence_logprobs(model, tokens)
                 mx.eval(ref_lp)
-            (loss, kl), grads = loss_and_grad(
-                model, tokens, old_lp, ref_lp, adv_all[s : s + cfg.grad_microbatch], mask
-            )
+            (loss, kl), grads = loss_and_grad(model, tokens, old_lp, ref_lp, adv, mask)
             total_grads = grads if total_grads is None else tree_map(mx.add, total_grads, grads)
             mx.eval(total_grads)
             loss_sum += loss.item()
@@ -208,7 +225,7 @@ def train(cfg: TrainConfig) -> Path:
 
     from smelt import log as flog
     from smelt import memory
-    from smelt.rewards import get_task
+    from smelt.envs import get_env
     from smelt.rollout import RolloutEngine
 
     memory.setup(cfg.memory_limit_gb)
@@ -227,7 +244,7 @@ def train(cfg: TrainConfig) -> Path:
     optimizer = optim.Adam(learning_rate=cfg.lr)
     start_step = load_checkpoint(run_dir, model, optimizer) if cfg.resume else 0
 
-    examples = get_task(cfg.task)(cfg.n_examples, seed=cfg.seed)
+    env = get_env(cfg.task, split="train", n_examples=cfg.n_examples, seed=cfg.seed)
     engine = RolloutEngine(model, tokenizer, cfg.max_tokens, cfg.temperature, cfg.top_p)
     loss_and_grad = nn.value_and_grad(model, make_loss_fn(cfg))
     pad_id = tokenizer.eos_token_id
@@ -241,11 +258,13 @@ def train(cfg: TrainConfig) -> Path:
     for step in range(start_step, cfg.steps):
         mx.random.seed(cfg.seed * 100003 + step)
         rng = random.Random(cfg.seed + step)
-        batch = [examples[rng.randrange(len(examples))] for _ in range(cfg.batch)]
+        ep_seeds = [rng.randrange(1 << 31) for _ in range(cfg.batch)]
         t0 = time.time()
 
-        def run_step(batch=batch):
-            groups = [engine.rollout_group(p, r, group_size) for p, r in batch]
+        def run_step(ep_seeds=ep_seeds):
+            groups = [
+                engine.rollout_episode_group(env, s, group_size, cfg.max_turns) for s in ep_seeds
+            ]
             metrics = train_step(model, optimizer, loss_and_grad, groups, cfg, pad_id)
             return groups, metrics
 
@@ -261,11 +280,13 @@ def train(cfg: TrainConfig) -> Path:
         mean = sum(rewards) / n
         std = (sum((r - mean) ** 2 for r in rewards) / n) ** 0.5
         step_s = time.time() - t0
+        turns = [len(t.turn_rewards) for g in groups for t in g.trajectories]
         logger.log(
             step,
             reward_mean=mean,
             reward_std=std,
             **metrics,
+            turns_mean=sum(turns) / len(turns),
             tokens_per_s=gen_tokens / step_s,
             step_s=step_s,
             peak_gb=memory.peak_gb(),

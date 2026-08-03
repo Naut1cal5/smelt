@@ -7,10 +7,11 @@ random success marker).
 
 import json
 import random
+import re
 import urllib.request
 from pathlib import Path
 
-from smelt.rewards.code_exec import make_code_reward
+from smelt.rewards.code_exec import extract_code, make_code_reward, run_tests
 
 DATA_URL = (
     "https://raw.githubusercontent.com/google-research/google-research/master/mbpp/mbpp.jsonl"
@@ -31,6 +32,47 @@ def _dataset(split: str, path: Path | None = None) -> list[dict]:
     lo, hi = _SPLITS[split]
     rows = [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
     return [r for r in rows if lo <= r["task_id"] <= hi]
+
+
+FEEDBACK = (
+    "Your solution failed. First failing test:\n{test}\nError:\n{error}\n\n"
+    "Fix the function and reply with the corrected ```python code block."
+)
+
+
+def _redact(text: str) -> str:
+    """Hide expected values (the RHS of ==) per line — in test lines AND tracebacks,
+    which quote the failing assert's source line."""
+    return re.sub(r"==.*$", "== <expected output hidden>", text, flags=re.MULTILINE)
+
+
+class CodeRepairEnv:
+    """Multi-turn MBPP repair: propose -> run tests -> see first (redacted) failure ->
+    fix. Per-turn reward = pass-fraction delta, so the episode return telescopes to the
+    final pass fraction — same scale as single-turn CodeEnv, comparable in evals.
+    # ponytail: redaction starves value-hardcoding; an input-keyed lookup built across
+    # turns is the residual hack ceiling (documented, not defended)."""
+
+    def __init__(self, split: str = "train", timeout_s: float = 5.0, path: Path | None = None):
+        self.problems = _dataset(split, path)
+        self.timeout_s = timeout_s
+
+    def reset(self, seed: int) -> str:
+        p = self.problems[random.Random(seed).randrange(len(self.problems))]
+        setup = p.get("test_setup_code") or ""
+        self._tests = [f"{setup}\n{t}" if setup else t for t in p["test_list"]]
+        self._prev = 0.0
+        return PROMPT.format(text=p["text"], example_test=p["test_list"][0])
+
+    def step(self, action: str) -> tuple[str, float, bool]:
+        results = run_tests(extract_code(action), self._tests, self.timeout_s)
+        frac = sum(ok for ok, _ in results) / len(results)
+        reward, self._prev = frac - self._prev, frac
+        if frac == 1.0:
+            return "", reward, True
+        idx = next(i for i, (ok, _) in enumerate(results) if not ok)
+        detail = _redact(results[idx][1][-400:])
+        return FEEDBACK.format(test=_redact(self._tests[idx]), error=detail), reward, False
 
 
 class CodeEnv:

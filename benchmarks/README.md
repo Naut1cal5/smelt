@@ -48,6 +48,43 @@ metric and lands with M1.
 Flagship overnight (4B, `--max-tokens 512`) remains pending; the 4B bench row above confirms
 it fits the memory budget with wide margin.
 
+## Overnight run — 1.7B on MBPP code-exec, held-out before/after (2026-08-02, seed 0)
+
+First specialization experiment with the M1 held-out protocol: greedy eval on the same 50
+held-out MBPP episodes (test split 11–510, episode seeds `0..49`) before and after training.
+
+```bash
+uv run smelt eval  --env code --model qwen3-1.7b --episodes 50            # before
+uv run smelt train --reward code --model qwen3-1.7b --max-tokens 512 \
+                   --steps 300 --run-name code-overnight                  # 300 steps
+uv run smelt eval  --env code --model qwen3-1.7b --episodes 50 \
+                   --adapter runs/code-overnight                          # after
+```
+
+Training measured: **300 steps in 2.45 h**, peak **10.28 GB** (16 GB budget), sampled
+training reward first-10-step mean **0.388** → last-10-step mean **0.621** (temp 1.0,
+group 4 × batch 2; curve: `benchmarks/code-overnight-reward.png`).
+
+Held-out result (the metric that counts):
+
+| | reward mean (50 eps) | fully solved |
+|---|---|---|
+| base, greedy | **0.487** | 21/50 |
+| + code-overnight adapter, greedy | **0.480** | 21/50 |
+
+Per-episode: 4 improved, 4 regressed, 42 unchanged.
+
+**Honest finding:** the training-reward climb did not transfer. What 300 GRPO steps bought
+here is *sharpening* — the sampled (temp 1.0) policy on training problems moved toward the
+model's greedy mode — not new held-out capability (greedy pass rate unchanged, 21/50).
+Consistent with the small data budget (300 steps × 8 completions ≈ 2.4k episodes over 374
+train problems) and with GRPO's known tendency to concentrate probability on already-likely
+solutions. The single-turn task also caps what "specialization" can mean: the model never
+sees its own failures. That is precisely the M2 bet — multi-turn repair (propose → run
+tests → fix) gives the policy a trainable skill the base model demonstrably lacks, instead
+of re-weighting one-shot sampling. Raw logs: `runs/eval-code-baseline.log`,
+`runs/eval-code-adapter.log`, `runs/code-overnight/log.jsonl`.
+
 ## v0.1 success criteria scorecard
 
 1. `smelt smoke` green < 5 min — **yes** (29 s).

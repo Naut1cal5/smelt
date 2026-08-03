@@ -51,3 +51,22 @@ def test_def_fence_beats_trailing_usage_fence():
     # Qwen-style: solution fence, then a separate "example usage" fence with asserts
     c = "```python\ndef add(a, b):\n    return a + b\n```\nUsage:\n```python\nassert add(1, 1) == 2\n```"
     assert extract_code(c) == "def add(a, b):\n    return a + b\n"
+
+
+def test_run_tests_reports_pass_and_detail():
+    from smelt.rewards.code_exec import run_tests
+
+    code = "def add(a, b):\n    return a + b\n"
+    results = run_tests(code, ["assert add(1, 2) == 3", "assert add(1, 2) == 4"])
+    assert results[0] == (True, "")
+    ok, detail = results[1]
+    assert not ok and "AssertionError" in detail
+
+
+def test_run_tests_timeout_detail():
+    from smelt.rewards.code_exec import run_tests
+
+    code = "def loop():\n    while True:\n        pass\n"
+    results = run_tests(code, ["loop()"], timeout_s=1.0)
+    ok, detail = results[0]
+    assert not ok and "timeout" in detail
