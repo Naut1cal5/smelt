@@ -9,3 +9,5 @@ __pycache__/
 *.egg-info/
 .superpowers/
 .claude/settings.local.json
+# internal working docs (specs/plans) — kept local, never shipped
+docs/superpowers/
