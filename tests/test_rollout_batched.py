@@ -97,3 +97,37 @@ def test_sample_batch_greedy_picks_argmax_and_logprob():
     assert toks.tolist() == [1, 0]
     expect = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     assert mx.allclose(lps, mx.take_along_axis(expect, toks[:, None], axis=-1).squeeze(-1)).item()
+
+
+TOK_ID = "mlx-community/Qwen3-0.6B-4bit"
+
+
+class ScriptEnv:
+    """Deterministic two-turn env (no sandbox nondeterminism)."""
+
+    def reset(self, seed: int) -> str:
+        self.turn = 0
+        return "Say the word apple."
+
+    def step(self, action: str):
+        self.turn += 1
+        if self.turn == 1:
+            return "Now say banana.", 0.25, False
+        return "", 1.0, True
+
+
+@pytest.mark.slow
+def test_batched_single_turn_matches_sequential_greedy():
+    from mlx_lm import load
+
+    from smelt.rollout import RolloutEngine
+
+    model, tokenizer = load(TOK_ID)
+    engine = RolloutEngine(model, tokenizer, max_tokens=24, temperature=0.0)
+    seq = engine.rollout_episode_group(ScriptEnv(), seed=5, group_size=3, max_turns=1)
+    bat = engine.rollout_episode_group_batched(
+        [ScriptEnv() for _ in range(3)], seed=5, max_turns=1
+    )
+    assert [t.tokens for t in bat.trajectories] == [t.tokens for t in seq.trajectories]
+    assert [t.turn_rewards for t in bat.trajectories] == [t.turn_rewards for t in seq.trajectories]
+    assert [t.action_mask for t in bat.trajectories] == [t.action_mask for t in seq.trajectories]

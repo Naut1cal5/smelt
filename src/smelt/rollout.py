@@ -176,6 +176,15 @@ def _safe_step(env, action: str):
         return "", 0.0, True
 
 
+def _parallel_steps(envs, actions):
+    """env.step for every row concurrently (CPU sandboxes; GPU is idle here).
+    _safe_step preserves the per-trajectory failure contract."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=len(envs)) as ex:
+        return list(ex.map(lambda ea: _safe_step(ea[0], ea[1]), zip(envs, actions)))
+
+
 class RolloutEngine:
     def __init__(self, model, tokenizer, max_tokens=256, temperature=1.0, top_p=1.0):
         from mlx_lm.sample_utils import make_sampler
@@ -256,6 +265,109 @@ class RolloutEngine:
             tids += [turn + 1] * len(frag)
             feed = gen_toks[-1:] + frag
         return Trajectory(toks, lps, amask, tids, rewards, "\n".join(texts))
+
+    def _decode_turn_batched(self, rows, cache, feed) -> None:
+        """Lockstep-decode one turn for all rows from aligned positions. feed: [G, 1].
+        Rows whose turn is over keep feeding pad; their tail is garbage beyond
+        true_len and is dropped at slice time (M3 plan design notes)."""
+        eos_ids = self._eos_ids()
+        pad = self.tokenizer.eos_token_id
+        for _ in range(self.max_tokens):
+            logits = self.model(feed, cache=cache)[:, -1, :]
+            toks, lps = sample_batch(logits, self.sampler)
+            mx.eval(toks, lps)
+            tl, ll = toks.tolist(), lps.tolist()
+            nxt = []
+            for r, row in enumerate(rows):
+                row.absorb(tl[r], ll[r], eos_ids, self.max_tokens)
+                # feed the sample next iter only while the turn is still open;
+                # the last sample of a finished turn is never fed
+                nxt.append(pad if row.turn_over else tl[r])
+            if all(r.turn_over for r in rows):
+                return
+            feed = mx.array(nxt)[:, None]
+
+    def rollout_episode_group_batched(self, envs, seed: int, max_turns: int = 1) -> GroupRollout:
+        """G episodes of one seed: turn 1 decodes in lockstep on a tiled cache, the
+        turn boundary scores all rows' sandboxes in parallel, and surviving rows
+        continue sequentially (M2 path) on their sliced cache row. envs: one
+        instance per row (stateful envs); reset(seed) must agree across rows."""
+        from mlx_lm.models.cache import make_prompt_cache
+
+        t_dec = t_env = 0.0
+        prompts = [e.reset(seed) for e in envs]
+        assert all(p == prompts[0] for p in prompts), "Env.reset(seed) must be deterministic"
+        ids = self.encode(prompts[0])
+        base = make_prompt_cache(self.model)
+        t0 = time.perf_counter()
+        if len(ids) > 1:
+            mx.eval(self.model(mx.array(ids[:-1])[None], cache=base))
+        cache = tile_cache(base, len(envs))
+        rows = [_Row(prompt_len=len(ids)) for _ in envs]
+        self._decode_turn_batched(rows, cache, mx.array([ids[-1]] * len(envs))[:, None])
+        t_dec += time.perf_counter() - t0
+        # capture lengths BEFORE commit/absorb_obs mutate gen_toks (true_len reads it)
+        lengths = [row.true_len for row in rows]
+        t0 = time.perf_counter()
+        actions = [self.tokenizer.decode(r.gen_toks, skip_special_tokens=True) for r in rows]
+        results = _parallel_steps(envs, actions)
+        t_env += time.perf_counter() - t0
+        for row, action, (obs, rew, done) in zip(rows, actions, results):
+            row.commit_turn(0, action, rew, done or not row.gen_toks)
+            row.pending_obs = obs
+        if max_turns > 1:
+            for r_idx, row in enumerate(rows):
+                if row.done:
+                    continue
+                d, e = self._continue_rows(
+                    envs[r_idx], row, cache, r_idx, lengths[r_idx], max_turns
+                )
+                t_dec += d
+                t_env += e
+        return GroupRollout(prompts[0], ids, [r.to_trajectory() for r in rows], t_dec, t_env)
+
+    def _continue_rows(self, env, row, cache, r_idx, length, max_turns):
+        """Turns 2+ for one row: slice its cache at true_len, then run the M2-style
+        sequential loop. Turn-2 feed mirrors M2: [last_sample] + glue + obs frag."""
+        from mlx_lm.generate import stream_generate
+
+        eos_ids = self._eos_ids()
+        dec = env_t = 0.0
+        row_cache = slice_cache(cache, r_idx, length)
+        obs = row.pending_obs
+        feed_head = [row.last_sample]
+        for turn in range(1, max_turns):
+            glue = [] if row.hit_eos_last else [self.tokenizer.eos_token_id]
+            frag = glue + observation_ids(self.tokenizer, obs)
+            row.absorb_obs(frag, next_turn=turn)
+            feed = feed_head + frag
+            gen_toks, gen_lps, parts = [], [], []
+            t0 = time.perf_counter()
+            for r in stream_generate(
+                self.model,
+                self.tokenizer,
+                prompt=feed,
+                max_tokens=self.max_tokens,
+                sampler=self.sampler,
+                prompt_cache=row_cache,
+            ):
+                gen_toks.append(r.token)
+                gen_lps.append(float(r.logprobs[r.token]))
+                parts.append(r.text)
+            dec += time.perf_counter() - t0
+            if not gen_toks:  # degenerate; end honestly (M2 contract)
+                break
+            for t, lp in zip(gen_toks, gen_lps):
+                row.absorb(t, lp, eos_ids, self.max_tokens)
+            action = "".join(parts)
+            t0 = time.perf_counter()
+            obs, rew, done = _safe_step(env, action)
+            env_t += time.perf_counter() - t0
+            row.commit_turn(turn, action, rew, done)
+            feed_head = [row.last_sample]
+            if done or turn == max_turns - 1:
+                break
+        return dec, env_t
 
     def rollout_episode_group(
         self, env, seed: int, group_size: int, max_turns: int = 1
