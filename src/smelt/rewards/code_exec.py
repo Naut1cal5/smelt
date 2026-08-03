@@ -45,8 +45,7 @@ def _run_one(workdir: str, test: str, timeout_s: float) -> tuple[bool, str]:
     # preexec_fn is not fork-safe once the parent has threads (M3 runs sandboxes from a
     # thread pool).
     src = (
-        _LIMITS_SRC
-        + f"import sys\nsys.path.insert(0, {workdir!r})\n"
+        _LIMITS_SRC + f"import sys\nsys.path.insert(0, {workdir!r})\n"
         "import solution\n"
         "globals().update({k: v for k, v in vars(solution).items() if not k.startswith('__')})\n"
         f"{test}\nprint({marker!r})"

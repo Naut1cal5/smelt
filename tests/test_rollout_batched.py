@@ -125,9 +125,7 @@ def test_batched_single_turn_matches_sequential_greedy():
     model, tokenizer = load(TOK_ID)
     engine = RolloutEngine(model, tokenizer, max_tokens=24, temperature=0.0)
     seq = engine.rollout_episode_group(ScriptEnv(), seed=5, group_size=3, max_turns=1)
-    bat = engine.rollout_episode_group_batched(
-        [ScriptEnv() for _ in range(3)], seed=5, max_turns=1
-    )
+    bat = engine.rollout_episode_group_batched([ScriptEnv() for _ in range(3)], seed=5, max_turns=1)
     assert [t.tokens for t in bat.trajectories] == [t.tokens for t in seq.trajectories]
     assert [t.turn_rewards for t in bat.trajectories] == [t.turn_rewards for t in seq.trajectories]
     assert [t.action_mask for t in bat.trajectories] == [t.action_mask for t in seq.trajectories]
@@ -142,9 +140,7 @@ def test_batched_multi_turn_matches_sequential_greedy():
     model, tokenizer = load(TOK_ID)
     engine = RolloutEngine(model, tokenizer, max_tokens=24, temperature=0.0)
     seq = engine.rollout_episode_group(ScriptEnv(), seed=7, group_size=2, max_turns=3)
-    bat = engine.rollout_episode_group_batched(
-        [ScriptEnv() for _ in range(2)], seed=7, max_turns=3
-    )
+    bat = engine.rollout_episode_group_batched([ScriptEnv() for _ in range(2)], seed=7, max_turns=3)
     for a, b in zip(seq.trajectories, bat.trajectories):
         assert a.tokens == b.tokens
         assert a.action_mask == b.action_mask

@@ -88,17 +88,31 @@ Defaults were tuned empirically on the smoke tier and are recorded in code:
 below that, all G completions of a group are near-identical, the group std → 0, and the
 advantage signal vanishes.
 
-## Rollout engine: one prefill per group
+## Rollout engine: batched group decode (M3)
 
-`RolloutEngine.rollout_episode_group` exploits that all G episodes of a group share the
-same initial prompt (same `reset(seed)`):
+`RolloutEngine.rollout_episode_group_batched` exploits that all G episodes of a group
+share the same initial prompt (same `reset(seed)`):
 
-1. Encode the prompt once via the tokenizer's chat template
-   (`add_generation_prompt=True`, `enable_thinking=False` where supported).
-2. Prefill the KV cache on episode 0; each episode's later turns keep extending the
-   same cache (observation tokens are prefilled, never re-rendered).
-3. For episodes 1..G−1, **rewind the cache** to `prompt_len − 1` (`trim_prompt_cache`)
-   and re-feed only the final prompt token — no re-prefill, no cache copy.
+1. Encode + prefill the prompt **once** at B=1, then tile the KV cache to B=G
+   (`tile_cache`, stock `KVCache` — rows stay position-aligned through turn 1).
+2. Decode all G episodes of turn 1 **in lockstep** ([G,1] forwards): decode is
+   memory-bandwidth-bound on the 4-bit weights, so one batched read serves G rows.
+   Measured: aggregate tokens/s ×2.2 at G=4 and ×2.6 at G=8 on 1.7B (×2.29/×2.92 at
+   0.6B); `smelt smoke` wall 29 s → 13 s. Token-exact vs sequential under greedy
+   (equivalence-tested, single- and multi-turn).
+3. At the turn boundary, all G `env.step` sandboxes run **concurrently** in a thread
+   pool (pure-CPU subprocesses; rlimits set in-child — no `preexec_fn`, which is not
+   fork-safe with threads).
+4. Rows that continue (multi-turn) get their cache row sliced out at its true length
+   (`slice_cache`) and proceed through the sequential per-row path — observation tokens
+   are prefilled, never re-rendered. `--no-batched-rollouts` falls back to the pre-M3
+   sequential engine (prefill once, rewind via `trim_prompt_cache` between episodes).
+
+There is deliberately **no decode/grad overlap**: on one GPU both phases contend for the
+same silicon, so verl-style generate-ahead buys nothing — the reasoning and the measured
+zero-copy shared-weights architecture (one 4-bit buffer = rollout policy + trainer base +
+GRPO reference) are in
+[docs/reports/2026-08-zero-copy-shared-weights.md](docs/reports/2026-08-zero-copy-shared-weights.md).
 
 Each `Trajectory` records `{tokens, gen-time logprobs, action_mask, turn_ids,
 turn_rewards, decoded actions}`. An env or reward that throws fails **that turn**

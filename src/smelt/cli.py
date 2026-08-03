@@ -66,7 +66,9 @@ def _cfg_from(args):
         cfg.memory_limit_gb = 8.0
         cfg.group = min(cfg.group, 4)
         cfg.batch = 1
-        cfg.grad_microbatch = min(cfg.grad_microbatch, 2)  # cap, don't clobber an explicit lower value
+        cfg.grad_microbatch = min(
+            cfg.grad_microbatch, 2
+        )  # cap, don't clobber an explicit lower value
     return cfg
 
 
