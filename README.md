@@ -57,7 +57,7 @@ rather than a constraint to work around.
 ## Quickstart
 
 ```bash
-git clone <this-repo> && cd smelt
+git clone https://github.com/Naut1cal5/smelt.git && cd smelt
 uv sync                              # Python 3.11+; deps: mlx ≥0.32, mlx-lm ≥0.31. That's it.
 
 uv run smelt smoke                   # CI gate: 20 GRPO steps on 0.6B — asserts reward slope > 0,

@@ -50,8 +50,8 @@ class CodeRepairEnv:
     """Multi-turn MBPP repair: propose -> run tests -> see first (redacted) failure ->
     fix. Per-turn reward = pass-fraction delta, so the episode return telescopes to the
     final pass fraction — same scale as single-turn CodeEnv, comparable in evals.
-    # ponytail: redaction starves value-hardcoding; an input-keyed lookup built across
-    # turns is the residual hack ceiling (documented, not defended)."""
+    Hack-resistance note: redaction starves value-hardcoding; an input-keyed lookup
+    built across turns is the residual hack ceiling (documented, not defended)."""
 
     def __init__(self, split: str = "train", timeout_s: float = 5.0, path: Path | None = None):
         self.problems = _dataset(split, path)

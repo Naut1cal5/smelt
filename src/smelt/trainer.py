@@ -18,7 +18,7 @@ def token_advantages(
 
     group_mean/std are over the group's episode returns. Terminal-only rewards make
     every turn's return-to-go equal the episode return, so this reduces exactly to
-    the v0.1 GRPO broadcast. # ponytail: episode-level baseline for every turn;
+    the v0.1 GRPO broadcast. Design note: episode-level baseline for every turn;
     turn-indexed baselines only if a dense-reward env shows early/late imbalance.
     """
     rtg, acc = [0.0] * len(turn_rewards), 0.0
@@ -122,7 +122,8 @@ def adapter_disabled(model):
 def sequence_logprobs(model, tokens: mx.array) -> mx.array:
     """Per-token logprobs of tokens[:, 1:] under the model. fp32 softmax for stable KL.
 
-    # ponytail: full-vocab logits materialized; chunk the lm_head if flagship runs OOM.
+    Memory note: full-vocab logits are materialized; chunk the lm_head if flagship
+    runs OOM.
     """
     logits = model(tokens[:, :-1]).astype(mx.float32)
     logp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
@@ -203,7 +204,7 @@ def save_checkpoint(run_dir: Path, model, optimizer, step: int) -> None:
             str(run_dir / "optimizer.safetensors"), dict(tree_flatten(optimizer.state))
         )
     except Exception:  # noqa: BLE001, S110 — best-effort save; adapter+step always land
-        pass  # ponytail: optimizer resume is best-effort
+        pass  # optimizer resume is best-effort by design; adapter + step always land
     (run_dir / "state.json").write_text(json.dumps({"step": step}))
 
 

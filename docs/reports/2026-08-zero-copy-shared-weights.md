@@ -118,7 +118,7 @@ M4 Pro MacBook Pro, 24 GB, macOS 25.5.
 | **Second-copy counterfactual delta** | **0.312 GB** | **0.902 GB** |
 | Reference-forward weight allocation | 0 | 0 |
 
-The money row: the counterfactual delta equals the frozen weight bytes **to the MB** on
+The decisive row: the counterfactual delta equals the frozen weight bytes **to the MB** on
 both tiers. Every consumer that does not share the buffer costs one full weight copy; a
 CUDA-style three-consumer design (inference engine + learner + reference) would hold
 ~2.7 GB of 1.7B weights where smelt holds 0.9 GB — and at the flagship 4B tier the same

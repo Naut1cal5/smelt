@@ -18,7 +18,7 @@ def _row_prompt(row: dict, system_prompt: str | None) -> str:
 
 
 class HubEnv:
-    """Single-turn adapter; multi-turn verifiers envs (env_response) land with M2."""
+    """Single-turn adapter; multi-turn verifiers envs (env_response) are not yet supported."""
 
     def __init__(self, venv):
         self.venv = venv

@@ -2,8 +2,8 @@
 
 Hack resistance: per-test process isolation, rlimits + wall timeout, and a random success
 marker the solution can't predict. Import-time `os._exit(0)` skips the marker -> fail.
-# ponytail: process-level sandbox only (no fs/network jail; nonce is ps-visible).
-# Upgrade path: macOS sandbox-exec/seatbelt profile if adversarial models matter.
+Scope note: process-level sandbox only (no fs/network jail; the nonce is ps-visible).
+Upgrade path: a macOS sandbox-exec/seatbelt profile if adversarial models matter.
 """
 
 import re
@@ -37,7 +37,7 @@ _LIMITS_SRC = (
 
 
 def _run_one(workdir: str, test: str, timeout_s: float) -> tuple[bool, str]:
-    marker = "FORGE_OK_" + secrets.token_hex(8)
+    marker = "SMELT_OK_" + secrets.token_hex(8)
     # -I drops cwd from sys.path; re-add the workdir explicitly so `solution` imports.
     # globals().update instead of `import *`: MBPP solutions use underscore names (_sum)
     # that `import *` silently drops.
