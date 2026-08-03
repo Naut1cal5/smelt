@@ -109,3 +109,9 @@ def test_grpo_loss_batch2_rows_stay_independent():
     adv = mx.array([[1.0, 1.0], [3.0, 3.0]])
     loss, _ = grpo_loss(lp, lp, lp, adv, mask, clip_eps=0.2, kl_beta=0.0)
     assert abs(loss.item() - (-2.0)) < 1e-5  # (-1*2 + -3*2) / 4 masked positions
+
+
+def test_batched_rollouts_default_on():
+    from smelt.trainer import TrainConfig
+
+    assert TrainConfig().batched_rollouts is True

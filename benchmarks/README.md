@@ -129,6 +129,53 @@ might buy most of this — untested. Raw logs: `runs/eval-repair-baseline.log`,
 `runs/eval-repair-adapter.log`, `runs/eval-code-repair-adapter.log`,
 `runs/repair-overnight/log.jsonl`.
 
+## M3 async engine — sequential vs batched rollouts (2026-08-03)
+
+Batched turn-1 group decode (lockstep [G,1] forwards on a tiled KV cache) + parallel env
+sandboxes at turn boundaries. Greedy, 128 max tokens, same prompt, one process, warm
+weights; ScriptEnv keeps env.step ~0 so this isolates decode throughput.
+
+```bash
+uv run python benchmarks/async_engine_bench.py qwen3-0.6b qwen3-1.7b
+```
+
+| Model | Group | Sequential tok/s | Batched tok/s | Speedup |
+|---|---|---|---|---|
+| Qwen3-0.6B 4-bit | 2 | 342.4 | 525.4 | 1.53× |
+| Qwen3-0.6B 4-bit | 4 | 345.4 | 791.5 | **2.29×** |
+| Qwen3-0.6B 4-bit | 8 | 346.1 | 1011.2 | 2.92× |
+| Qwen3-1.7B 4-bit | 2 | 179.9 | 290.5 | 1.61× |
+| Qwen3-1.7B 4-bit | 4 | 182.0 | 400.0 | **2.20×** |
+| Qwen3-1.7B 4-bit | 8 | 182.2 | 471.6 | 2.59× |
+
+Sub-linear in G as expected: per-iteration Python/sampling overhead plus rows finishing at
+different lengths (finished rows pad until the last row ends). End-to-end: `smelt smoke`
+wall dropped 29 s → **13 s** through the batched path (same gate, slope +0.0069, peak
+1.21 GB). Correctness gate: batched decode is token-exact vs the sequential engine under
+greedy, single- and multi-turn (`tests/test_rollout_batched.py`). Step-time before/after
+on a real training config lands with the first post-M3 overnight.
+
+## Zero-copy shared weights — measured (2026-08-03)
+
+One 4-bit weight buffer serves rollout policy, trainer base, and GRPO reference
+(adapter scale 0). The probe snapshots memory per phase, then loads a literal second
+model copy — the counterfactual any two-engine (separate rollout/learner) design pays.
+
+```bash
+uv run python benchmarks/zero_copy_probe.py qwen3-1.7b
+```
+
+| | 0.6B | 1.7B |
+|---|---|---|
+| Frozen 4-bit weights | 0.312 GB | 0.902 GB |
+| LoRA trainable | 11.0 MB | 19.0 MB |
+| Reference-forward extra weight memory | **0** (active returns to load baseline) | **0** |
+| Second-copy counterfactual delta | **0.312 GB** | **0.902 GB** |
+
+`counterfactual_delta_gb == frozen_weights_gb` to the MB on both tiers: every weight
+consumer that is *not* shared costs one full weight copy; smelt pays that zero times.
+Full analysis: `docs/reports/2026-08-zero-copy-shared-weights.md`.
+
 ## v0.1 success criteria scorecard
 
 1. `smelt smoke` green < 5 min — **yes** (29 s).
