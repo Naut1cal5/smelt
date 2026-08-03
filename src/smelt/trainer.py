@@ -29,7 +29,11 @@ def token_advantages(
 
 
 def grpo_loss(new_logp, old_logp, ref_logp, advantages, mask, clip_eps: float, kl_beta: float):
-    """Token-mean clipped PG + k3 KL to reference. logp/mask/advantages: [B, T]."""
+    """Token-mean clipped PG + k3 KL to reference. logp/mask/advantages: [B, T].
+
+    Also returns the max masked importance ratio — the loss-spike diagnostic:
+    spikes with a huge ratio_max are old-vs-new policy divergence on rare tokens
+    (clip handles the gradient; the raw PG term still inflates the logged loss)."""
     adv = advantages  # per-token; constant rows reproduce the v0.1 broadcast
     ratio = mx.exp(new_logp - old_logp)
     pg = -mx.minimum(ratio * adv, mx.clip(ratio, 1 - clip_eps, 1 + clip_eps) * adv)
@@ -37,7 +41,21 @@ def grpo_loss(new_logp, old_logp, ref_logp, advantages, mask, clip_eps: float, k
     denom = mx.maximum(mask.sum(), 1)
     loss = ((pg + kl_beta * kl) * mask).sum() / denom
     kl_mean = (kl * mask).sum() / denom
-    return loss, kl_mean
+    ratio_max = (ratio * mask).max()
+    return loss, kl_mean, ratio_max
+
+
+def sample_nondegenerate(sample, max_resamples: int):
+    """DAPO-style degenerate-group filter: a group whose episode returns are all
+    identical has zero advantage and contributes nothing to the gradient. Draw
+    again (fresh episode seed) up to max_resamples times; keep the last draw if
+    the budget runs out, so a step never blocks on an all-easy/all-hard pocket."""
+    g = sample()
+    n = 0
+    while n < max_resamples and len({t.reward for t in g.trajectories}) == 1:
+        g = sample()
+        n += 1
+    return g, n
 
 
 # ---------------- model plumbing ----------------
@@ -74,6 +92,7 @@ class TrainConfig:
     seed: int = 0
     grad_microbatch: int = 4  # sequences per gradient forward; bounds logits memory
     batched_rollouts: bool = True  # M3: lockstep turn-1 group decode + parallel env stepping
+    dynamic_sampling: bool = False  # DAPO-style: resample zero-advantage (saturated) groups
     lora_rank: int = 8
     lora_layers: int = 16
     grad_checkpoint: bool = True
@@ -166,7 +185,7 @@ def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id
     from mlx.utils import tree_map
 
     total_grads, n_micro = None, 0
-    loss_sum = kl_sum = 0.0
+    loss_sum = kl_sum = ratio_max = 0.0
     for g in groups:
         returns = [t.reward for t in g.trajectories]
         gmean = sum(returns) / len(returns)
@@ -180,17 +199,18 @@ def train_step(model, optimizer, loss_and_grad, groups, cfg: TrainConfig, pad_id
             with adapter_disabled(model):
                 ref_lp = sequence_logprobs(model, tokens)
                 mx.eval(ref_lp)
-            (loss, kl), grads = loss_and_grad(model, tokens, old_lp, ref_lp, adv, mask)
+            (loss, kl, rmax), grads = loss_and_grad(model, tokens, old_lp, ref_lp, adv, mask)
             total_grads = grads if total_grads is None else tree_map(mx.add, total_grads, grads)
             mx.eval(total_grads)
             loss_sum += loss.item()
             kl_sum += kl.item()
+            ratio_max = max(ratio_max, rmax.item())
             n_micro += 1
     total_grads = tree_map(lambda x: x / n_micro, total_grads)
     total_grads, _ = optim.clip_grad_norm(total_grads, max_norm=1.0)
     optimizer.update(model, total_grads)
     mx.eval(model.trainable_parameters(), optimizer.state)
-    return {"loss": loss_sum / n_micro, "kl": kl_sum / n_micro}
+    return {"loss": loss_sum / n_micro, "kl": kl_sum / n_micro, "ratio_max": ratio_max}
 
 
 def save_checkpoint(run_dir: Path, model, optimizer, step: int) -> None:
@@ -263,27 +283,35 @@ def train(cfg: TrainConfig) -> Path:
 
     for step in range(start_step, cfg.steps):
         mx.random.seed(cfg.seed * 100003 + step)
-        rng = random.Random(cfg.seed + step)
-        ep_seeds = [rng.randrange(1 << 31) for _ in range(cfg.batch)]
         t0 = time.time()
 
-        def run_step(ep_seeds=ep_seeds):
-            if cfg.batched_rollouts:
-                groups = [
-                    engine.rollout_episode_group_batched(envs[:group_size], s, cfg.max_turns)
-                    for s in ep_seeds
-                ]
-            else:
-                groups = [
-                    engine.rollout_episode_group(env, s, group_size, cfg.max_turns)
-                    for s in ep_seeds
-                ]
+        def run_step(step=step):
+            # rng is rebuilt per attempt so an OOM retry replays the same seed
+            # sequence; the non-dynamic path draws the exact seeds it always did.
+            rng = random.Random(cfg.seed + step)
+
+            def sample_group(s):
+                if cfg.batched_rollouts:
+                    return engine.rollout_episode_group_batched(envs[:group_size], s, cfg.max_turns)
+                return engine.rollout_episode_group(env, s, group_size, cfg.max_turns)
+
+            groups, resampled = [], 0
+            for _ in range(cfg.batch):
+                if cfg.dynamic_sampling:
+                    g, n = sample_nondegenerate(
+                        lambda: sample_group(rng.randrange(1 << 31)), max_resamples=3
+                    )
+                    resampled += n
+                else:
+                    g = sample_group(rng.randrange(1 << 31))
+                groups.append(g)
             tg = time.time()
             metrics = train_step(model, optimizer, loss_and_grad, groups, cfg, pad_id)
             metrics |= {
                 "decode_s": sum(g.decode_s for g in groups),
                 "env_s": sum(g.env_s for g in groups),
                 "grad_s": time.time() - tg,
+                "resampled": resampled,
             }
             return groups, metrics
 
