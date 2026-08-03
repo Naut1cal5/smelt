@@ -25,6 +25,12 @@ def _add_train_flags(p):
         default=4,
         help="sequences per gradient forward; bounds logits memory",
     )
+    p.add_argument(
+        "--no-batched-rollouts",
+        dest="batched_rollouts",
+        action="store_false",
+        help="fall back to the sequential (pre-M3) rollout path",
+    )
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--kl-beta", type=float, default=0.04)
@@ -48,6 +54,7 @@ def _cfg_from(args):
         max_tokens=args.max_tokens,
         max_turns=args.max_turns,
         grad_microbatch=args.grad_microbatch,
+        batched_rollouts=args.batched_rollouts,
         temperature=args.temperature,
         lr=args.lr,
         kl_beta=args.kl_beta,

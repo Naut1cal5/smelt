@@ -73,6 +73,7 @@ class TrainConfig:
     clip_eps: float = 0.2
     seed: int = 0
     grad_microbatch: int = 4  # sequences per gradient forward; bounds logits memory
+    batched_rollouts: bool = True  # M3: lockstep turn-1 group decode + parallel env stepping
     lora_rank: int = 8
     lora_layers: int = 16
     grad_checkpoint: bool = True
@@ -244,7 +245,11 @@ def train(cfg: TrainConfig) -> Path:
     optimizer = optim.Adam(learning_rate=cfg.lr)
     start_step = load_checkpoint(run_dir, model, optimizer) if cfg.resume else 0
 
-    env = get_env(cfg.task, split="train", n_examples=cfg.n_examples, seed=cfg.seed)
+    envs = [
+        get_env(cfg.task, split="train", n_examples=cfg.n_examples, seed=cfg.seed)
+        for _ in range(cfg.group if cfg.batched_rollouts else 1)
+    ]
+    env = envs[0]
     engine = RolloutEngine(model, tokenizer, cfg.max_tokens, cfg.temperature, cfg.top_p)
     loss_and_grad = nn.value_and_grad(model, make_loss_fn(cfg))
     pad_id = tokenizer.eos_token_id
@@ -262,9 +267,16 @@ def train(cfg: TrainConfig) -> Path:
         t0 = time.time()
 
         def run_step(ep_seeds=ep_seeds):
-            groups = [
-                engine.rollout_episode_group(env, s, group_size, cfg.max_turns) for s in ep_seeds
-            ]
+            if cfg.batched_rollouts:
+                groups = [
+                    engine.rollout_episode_group_batched(envs[:group_size], s, cfg.max_turns)
+                    for s in ep_seeds
+                ]
+            else:
+                groups = [
+                    engine.rollout_episode_group(env, s, group_size, cfg.max_turns)
+                    for s in ep_seeds
+                ]
             tg = time.time()
             metrics = train_step(model, optimizer, loss_and_grad, groups, cfg, pad_id)
             metrics |= {
