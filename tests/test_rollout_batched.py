@@ -85,3 +85,15 @@ def test_slice_cache_extracts_row_at_true_length():
     for s, (k, _) in zip(row1, per_layer):
         assert s.offset == 4 and s.keys.shape[0] == 1
         assert mx.allclose(s.keys[..., :4, :], k[..., :4, :]).item()
+
+
+def test_sample_batch_greedy_picks_argmax_and_logprob():
+    from mlx_lm.sample_utils import make_sampler
+
+    from smelt.rollout import sample_batch
+
+    logits = mx.array([[0.0, 2.0, 1.0], [3.0, 0.0, 0.0]])
+    toks, lps = sample_batch(logits, make_sampler(temp=0.0))
+    assert toks.tolist() == [1, 0]
+    expect = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    assert mx.allclose(lps, mx.take_along_axis(expect, toks[:, None], axis=-1).squeeze(-1)).item()

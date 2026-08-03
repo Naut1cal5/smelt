@@ -157,6 +157,15 @@ def slice_cache(cache: list, row: int, length: int) -> list:
     return out
 
 
+def sample_batch(logits, sampler):
+    """[G, V] logits -> (sampled tokens [G], their logprobs [G]). Same log-softmax
+    convention as mlx-lm's generate_step, so gen-time old-logprobs stay comparable."""
+    logp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    toks = sampler(logp)
+    lps = mx.take_along_axis(logp, toks[:, None], axis=-1).squeeze(-1)
+    return toks, lps
+
+
 def _safe_step(env, action: str):
     """A throwing env/reward fails the turn (reward 0, episode ends, logged), never the
     run — same contract as v0.1 _safe_reward."""
