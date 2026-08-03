@@ -153,7 +153,57 @@ different lengths (finished rows pad until the last row ends). End-to-end: `smel
 wall dropped 29 s → **13 s** through the batched path (same gate, slope +0.0069, peak
 1.21 GB). Correctness gate: batched decode is token-exact vs the sequential engine under
 greedy, single- and multi-turn (`tests/test_rollout_batched.py`). Step-time before/after
-on a real training config lands with the first post-M3 overnight.
+on a real training config: next section.
+
+## Post-M3 soak — repair config re-run on the batched engine (2026-08-03)
+
+Same command as the repair overnight above (`--reward code-repair --model qwen3-1.7b
+--max-turns 3 --max-tokens 512 --steps 300 --grad-microbatch 2`), run name
+`repair-m3-soak`. Two questions: (1) what does the batched engine buy end-to-end on a
+real training config, and (2) does the repair/transfer result replicate?
+
+**End-to-end step time** (300 steps each, identical config, same machine):
+
+| | pre-M3 sequential (`repair-overnight`) | batched (`repair-m3-soak`) |
+|---|---|---|
+| wall clock, 300 steps | 5.61 h | **4.96 h** |
+| step_s mean / median | 67.5 / 66.7 | **59.7 / 57.8** |
+| rollout tok/s mean | 83.9 | **106.9** (+27%) |
+| peak memory | 12.30 GB | 12.31 GB |
+
+Breakdown (mean / median, new fields — the pre-M3 log predates them): decode 38.2 / 37.3 s,
+env 0.93 / 0.46 s, grad 20.6 / 20.1 s; the three sum to the step time. **Why ×1.13 end-to-end
+when the engine bench shows ×2.20 at G=4:** Amdahl. The gradient pass (~35% of the step) is
+untouched by M3; batching applies only to turn-1 lockstep decode, and multi-turn episodes
+spend most decode in the per-row continuation path; the bench isolated turn-1 greedy decode
+at 128 tokens with a no-op env. The parallel-sandbox change did land fully: env time is
+under 1 s/step. Soak health: 300/300 steps, zero engine errors, flat 12.31 GB, KL mean
+0.061 (max 0.181), 20% saturated steps — statistically indistinguishable from the
+sequential run (0.066 / 0.186 / 21%). Sporadic large loss values on hard batches appear in
+both runs (33 vs 41 steps with |loss| > 10; grad-norm clip keeps them from destabilizing
+KL) — a property of the objective, not the engine.
+
+**Replication of the repair/transfer result — honest miss on magnitude.** Same 50 held-out
+episodes, same protocol as above:
+
+| | reward mean (50 eps) | fully solved | turns mean |
+|---|---|---|---|
+| repair 3-turn, base | 0.540 | 24/50 | 2.10 |
+| repair 3-turn, + `repair-overnight` adapter (pre-M3) | 0.693 | 30/50 | 1.94 |
+| repair 3-turn, + `repair-m3-soak` adapter | **0.587** | 25/50 | 2.10 |
+| one-shot, base | 0.487 | 21/50 | 1 |
+| one-shot, + `repair-overnight` adapter (pre-M3) | 0.593 | 25/50 | 1 |
+| one-shot, + `repair-m3-soak` adapter | **0.493** | 21/50 | 1 |
+
+The trained-task gain replicates in direction but not size (+0.047 vs +0.153), and the
+one-shot transfer does not replicate (+0.007 vs +0.107). The two runs are independent
+draws — the batched engine consumes the RNG stream differently, so identical seeds still
+produce different sampled trajectories. Conclusion we stand behind: 300-step multi-turn
+repair training on 1.7B reliably improves the trained task by *some* margin, but the
++0.15/+0.11 numbers above are the better half of (at least) two runs, and the transfer
+claim is 1-for-2. More seeds are the only cure. Raw logs:
+`runs/repair-m3-soak/log.jsonl`, `runs/eval-repair-m3-soak.log`,
+`runs/eval-code-m3-soak.log`.
 
 ## Zero-copy shared weights — measured (2026-08-03)
 

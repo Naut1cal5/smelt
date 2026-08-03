@@ -98,6 +98,12 @@ Two findings worth the ink:
 2. **The adapter extracts ~2× more value from test feedback**: the repair-minus-one-shot
    gap grew from 0.053 (base) to 0.100 (adapter).
 
+Replication status, stated plainly: a second identical-config run (through the batched
+engine, so a different sampled trajectory) reproduced the trained-task gain in direction
+but not size (0.540 → 0.587) and did not reproduce the one-shot transfer (0.487 → 0.493).
+Treat the headline as the better half of two runs pending more seeds — details in
+[benchmarks/](benchmarks/README.md).
+
 **Engine throughput** (batched vs sequential rollouts, greedy, identical prompts):
 
 | Model | G=4 | G=8 |
@@ -243,7 +249,10 @@ caches stay position-aligned through turn 1).
    proceed through the sequential per-row path (obs tokens prefilled, never re-rendered).
 
 Measured: ×2.2 aggregate tokens/s at G=4 on 1.7B (×2.6 at G=8); the smoke gate dropped
-29 s → 13 s end-to-end. `--no-batched-rollouts` falls back to the sequential engine
+29 s → 13 s end-to-end. On a real 3-turn training config the end-to-end win is ×1.13
+(67.5 → 59.7 s/step, 5.61 → 4.96 h per 300 steps) — the gradient pass and per-row
+multi-turn continuation don't batch, and honest accounting says so
+([benchmarks](benchmarks/README.md)). `--no-batched-rollouts` falls back to the sequential engine
 (prefill once, rewind the cache between episodes). There is deliberately **no
 decode/grad overlap**: on one GPU both phases contend for the same silicon, so
 generate-ahead schemes buy nothing — the honest reasoning is in the
