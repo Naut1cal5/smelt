@@ -25,15 +25,15 @@ def extract_code(completion: str) -> str:
     return (defs or blocks)[-1]
 
 
-def _set_limits():
-    import resource
-
-    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
-    try:
-        resource.setrlimit(resource.RLIMIT_DATA, (512 * 1024**2, 512 * 1024**2))
-        resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
-    except (ValueError, OSError):
-        pass  # macOS enforces these loosely; the wall timeout is the real backstop
+_LIMITS_SRC = (
+    "import resource\n"
+    "resource.setrlimit(resource.RLIMIT_CPU, (5, 5))\n"
+    "try:\n"
+    "    resource.setrlimit(resource.RLIMIT_DATA, (512 * 1024**2, 512 * 1024**2))\n"
+    "    resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))\n"
+    "except (ValueError, OSError):\n"
+    "    pass\n"  # macOS enforces these loosely; the wall timeout is the real backstop
+)
 
 
 def _run_one(workdir: str, test: str, timeout_s: float) -> tuple[bool, str]:
@@ -41,8 +41,12 @@ def _run_one(workdir: str, test: str, timeout_s: float) -> tuple[bool, str]:
     # -I drops cwd from sys.path; re-add the workdir explicitly so `solution` imports.
     # globals().update instead of `import *`: MBPP solutions use underscore names (_sum)
     # that `import *` silently drops.
+    # rlimits are set inside the child (first lines of src, before the solution import):
+    # preexec_fn is not fork-safe once the parent has threads (M3 runs sandboxes from a
+    # thread pool).
     src = (
-        f"import sys\nsys.path.insert(0, {workdir!r})\n"
+        _LIMITS_SRC
+        + f"import sys\nsys.path.insert(0, {workdir!r})\n"
         "import solution\n"
         "globals().update({k: v for k, v in vars(solution).items() if not k.startswith('__')})\n"
         f"{test}\nprint({marker!r})"
@@ -54,7 +58,6 @@ def _run_one(workdir: str, test: str, timeout_s: float) -> tuple[bool, str]:
             capture_output=True,
             text=True,
             timeout=timeout_s,
-            preexec_fn=_set_limits,
             env={},
             check=False,  # nonzero exit = failed test, scored not raised
         )
