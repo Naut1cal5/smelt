@@ -131,3 +131,22 @@ def test_batched_single_turn_matches_sequential_greedy():
     assert [t.tokens for t in bat.trajectories] == [t.tokens for t in seq.trajectories]
     assert [t.turn_rewards for t in bat.trajectories] == [t.turn_rewards for t in seq.trajectories]
     assert [t.action_mask for t in bat.trajectories] == [t.action_mask for t in seq.trajectories]
+
+
+@pytest.mark.slow
+def test_batched_multi_turn_matches_sequential_greedy():
+    from mlx_lm import load
+
+    from smelt.rollout import RolloutEngine
+
+    model, tokenizer = load(TOK_ID)
+    engine = RolloutEngine(model, tokenizer, max_tokens=24, temperature=0.0)
+    seq = engine.rollout_episode_group(ScriptEnv(), seed=7, group_size=2, max_turns=3)
+    bat = engine.rollout_episode_group_batched(
+        [ScriptEnv() for _ in range(2)], seed=7, max_turns=3
+    )
+    for a, b in zip(seq.trajectories, bat.trajectories):
+        assert a.tokens == b.tokens
+        assert a.action_mask == b.action_mask
+        assert a.turn_ids == b.turn_ids
+        assert a.turn_rewards == b.turn_rewards
