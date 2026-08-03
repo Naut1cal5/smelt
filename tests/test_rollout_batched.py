@@ -45,3 +45,43 @@ def test_row_commit_turn_accumulates_trajectory_fields():
     assert row.logprobs == [-0.1, -0.2, 0.0, 0.0]
     assert row.turn_rewards == [0.25]
     assert not row.done and row.gen_toks == []  # re-armed for next turn
+
+
+def _filled_cache(B, H, T, D, layers=2):
+    from mlx_lm.models.cache import KVCache
+
+    caches, per_layer = [], []
+    for _ in range(layers):
+        c = KVCache()
+        k = mx.random.normal((B, H, T, D))
+        v = mx.random.normal((B, H, T, D))
+        c.update_and_fetch(k, v)
+        caches.append(c)
+        per_layer.append((k, v))
+    return caches, per_layer
+
+
+def test_tile_cache_replicates_rows_and_offset():
+    from smelt.rollout import tile_cache
+
+    caches, per_layer = _filled_cache(B=1, H=2, T=5, D=4)
+    tiled = tile_cache(caches, group=3)
+    for t, (k, v) in zip(tiled, per_layer):
+        assert t.offset == 5
+        for r in range(3):
+            assert mx.allclose(t.keys[r : r + 1, :, :5, :], k).item()
+            assert mx.allclose(t.values[r : r + 1, :, :5, :], v).item()
+
+
+def test_slice_cache_extracts_row_at_true_length():
+    from smelt.rollout import slice_cache, tile_cache
+
+    caches, per_layer = _filled_cache(B=1, H=2, T=6, D=4)
+    tiled = tile_cache(caches, group=2)
+    # rows diverge: write junk into row 1's tail to prove slicing drops it
+    for t in tiled:
+        t.keys[1:2, :, 4:, :] = mx.zeros_like(t.keys[1:2, :, 4:, :])
+    row1 = slice_cache(tiled, row=1, length=4)
+    for s, (k, _) in zip(row1, per_layer):
+        assert s.offset == 4 and s.keys.shape[0] == 1
+        assert mx.allclose(s.keys[..., :4, :], k[..., :4, :]).item()

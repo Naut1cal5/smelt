@@ -5,6 +5,8 @@ import time
 import traceback
 from dataclasses import dataclass, field
 
+import mlx.core as mx
+
 
 @dataclass
 class Trajectory:
@@ -125,6 +127,34 @@ def observation_ids(tokenizer, obs: str) -> list[int]:
     if marker in frag or obs not in frag:
         raise ValueError("cannot locate a clean observation fragment in the chat template")
     return tokenizer.encode(frag, add_special_tokens=False)
+
+
+def tile_cache(cache: list, group: int) -> list:
+    """Tile a B=1 prefilled per-layer cache to B=group (one shared prompt prefill,
+    G divergent continuations). Allocates the G copies; KV for 1.7B at ~700 tokens
+    is ~80MB/row, so G=4 costs ~a quarter GB — inside the envelope."""
+    from mlx_lm.models.cache import KVCache
+
+    out = []
+    for c in cache:
+        k, v = c.state  # getter slices to offset
+        t = KVCache()
+        t.state = (mx.repeat(k, group, axis=0), mx.repeat(v, group, axis=0))
+        out.append(t)
+    return out
+
+
+def slice_cache(cache: list, row: int, length: int) -> list:
+    """Extract one row's cache truncated to its true length (drops pad garbage
+    beyond L_i = prompt_len + n_i - 1; see the M3 plan's design notes)."""
+    from mlx_lm.models.cache import KVCache
+
+    out = []
+    for c in cache:
+        s = KVCache()
+        s.state = (c.keys[row : row + 1, :, :length, :], c.values[row : row + 1, :, :length, :])
+        out.append(s)
+    return out
 
 
 def _safe_step(env, action: str):
