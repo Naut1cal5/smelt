@@ -3,7 +3,7 @@ prefill once, then rewind the cache to prompt_len-1 between rollouts and re-feed
 
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -27,6 +27,73 @@ class GroupRollout:
     trajectories: list[Trajectory]
     decode_s: float = 0.0  # wall spent generating tokens (GPU)
     env_s: float = 0.0  # wall spent in env.step (CPU sandboxes)
+
+
+@dataclass
+class _Row:
+    """One episode slot in a batched group decode. Tracks the current turn's samples
+    and the accumulated Trajectory fields. Positions per the M3 design notes: the
+    last sample of a turn is never fed, so true cache len = prompt_len + n - 1."""
+
+    prompt_len: int
+    tokens: list[int] = field(default_factory=list)
+    logprobs: list[float] = field(default_factory=list)
+    action_mask: list[int] = field(default_factory=list)
+    turn_ids: list[int] = field(default_factory=list)
+    turn_rewards: list[float] = field(default_factory=list)
+    texts: list[str] = field(default_factory=list)
+    gen_toks: list[int] = field(default_factory=list)
+    gen_lps: list[float] = field(default_factory=list)
+    turn_over: bool = False
+    hit_eos: bool = False
+    done: bool = False
+    last_sample: int = -1  # gen_toks[-1] snapshotted at commit_turn (turn-2 feed head)
+    hit_eos_last: bool = False  # hit_eos snapshotted at commit_turn (glue decision)
+    pending_obs: str = ""  # obs returned by env.step, consumed if the row continues
+
+    @property
+    def true_len(self) -> int:
+        return self.prompt_len + max(len(self.gen_toks) - 1, 0)
+
+    def absorb(self, tok: int, lp: float, eos_ids: set[int], max_tokens: int) -> None:
+        if self.turn_over:
+            return
+        self.gen_toks.append(tok)
+        self.gen_lps.append(lp)
+        if tok in eos_ids:
+            self.turn_over = self.hit_eos = True
+        elif len(self.gen_toks) >= max_tokens:
+            self.turn_over = True
+
+    def commit_turn(self, turn: int, action: str, reward: float, done: bool) -> None:
+        n = len(self.gen_toks)
+        self.tokens += self.gen_toks
+        self.logprobs += self.gen_lps
+        self.action_mask += [1] * n
+        self.turn_ids += [turn] * n
+        self.texts.append(action)
+        self.turn_rewards.append(reward)
+        self.done = done
+        self.last_sample = self.gen_toks[-1] if self.gen_toks else -1
+        self.hit_eos_last = self.hit_eos
+
+    def absorb_obs(self, frag: list[int], next_turn: int) -> None:
+        self.tokens += frag
+        self.logprobs += [0.0] * len(frag)
+        self.action_mask += [0] * len(frag)
+        self.turn_ids += [next_turn] * len(frag)
+        self.gen_toks, self.gen_lps = [], []
+        self.turn_over = self.hit_eos = False
+
+    def to_trajectory(self) -> Trajectory:
+        return Trajectory(
+            self.tokens,
+            self.logprobs,
+            self.action_mask,
+            self.turn_ids,
+            self.turn_rewards,
+            "\n".join(self.texts),
+        )
 
 
 def observation_ids(tokenizer, obs: str) -> list[int]:
