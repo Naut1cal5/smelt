@@ -296,6 +296,17 @@ def test_env_reset_cleans_previous_workspace():
     env._cleanup()
 
 
+# --- registry -------------------------------------------------------------
+
+
+def test_get_env_terminal():
+    from smelt.envs import get_env
+
+    env = get_env("terminal", split="train")
+    assert isinstance(env, TerminalEnv) and env.split == "train"
+    assert get_env("terminal", split="test-template").split == "test-template"
+
+
 def test_filter_lines_deterministic():
     a = gen_filter_lines(instance_id=42)
     b = gen_filter_lines(instance_id=42)

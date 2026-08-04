@@ -47,11 +47,17 @@ def make_env(name: str, split: str = "train") -> Env:
         from smelt.envs.code import CodeRepairEnv
 
         return CodeRepairEnv(split=split)
+    if name == "terminal":
+        from smelt.envs.terminal import TerminalEnv
+
+        return TerminalEnv(split=split)
     if name.startswith("hub:"):
         from smelt.envs.hub import load_hub_env
 
         return load_hub_env(name[4:])
-    raise ValueError(f"unknown env {name!r}; available: code, code-repair, hub:<env-id>")
+    raise ValueError(
+        f"unknown env {name!r}; available: code, code-repair, terminal, hub:<env-id>"
+    )
 
 
 def get_env(name: str, *, split: str = "train", n_examples: int = 512, seed: int = 0) -> Env:
