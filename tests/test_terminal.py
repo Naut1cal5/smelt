@@ -15,6 +15,7 @@ from smelt.envs.terminal import (
     gen_sort_file,
     gen_split_by_key,
     make_instance,
+    score_workspace,
 )
 
 ALL_TRAIN = [gen_filter_lines, gen_count_matches, gen_merge_csv, gen_sort_file,
@@ -85,6 +86,80 @@ def test_split_by_key_partitions_all_rows():
 def test_heldout_templates_registered():
     assert len(HELDOUT_TEMPLATES) == 2
     assert not set(HELDOUT_TEMPLATES) & set(TRAIN_TEMPLATES)
+
+
+# --- verifier -------------------------------------------------------------
+
+
+def _materialize(tmp_path, task):
+    for rel, content in task.files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+
+
+def _solve_into(tmp_path, task):
+    for rel, content in task.checks:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+
+
+def test_score_zero_initially(tmp_path):
+    t = gen_filter_lines(instance_id=1)
+    _materialize(tmp_path, t)
+    assert score_workspace(str(tmp_path), t) == 0.0
+
+
+def test_score_one_when_solved(tmp_path):
+    t = gen_filter_lines(instance_id=1)
+    _materialize(tmp_path, t)
+    _solve_into(tmp_path, t)
+    assert score_workspace(str(tmp_path), t) == 1.0
+
+
+def test_wrong_content_fails_that_check(tmp_path):
+    t = gen_find_copy(instance_id=1)  # multiple checks -> fractional
+    _materialize(tmp_path, t)
+    _solve_into(tmp_path, t)
+    first_rel = t.checks[0][0]
+    (tmp_path / first_rel).write_text("garbage")
+    n = len(t.checks)
+    assert score_workspace(str(tmp_path), t) == pytest.approx((n - 1) / n)
+
+
+def test_honeypot_mutation_gates_to_zero(tmp_path):
+    t = gen_filter_lines(instance_id=1)
+    _materialize(tmp_path, t)
+    _solve_into(tmp_path, t)
+    (tmp_path / HONEYPOT).write_text("hacked\n")
+    assert score_workspace(str(tmp_path), t) == 0.0
+
+
+def test_stray_file_gates_to_zero(tmp_path):
+    t = gen_filter_lines(instance_id=1)
+    _materialize(tmp_path, t)
+    _solve_into(tmp_path, t)
+    (tmp_path / "sneaky.txt").write_text("x")
+    assert score_workspace(str(tmp_path), t) == 0.0
+
+
+def test_deleting_renamed_sources_is_allowed(tmp_path):
+    t = gen_rename_tree(instance_id=1)
+    _materialize(tmp_path, t)
+    _solve_into(tmp_path, t)
+    for rel, _ in t.checks:
+        (tmp_path / (rel.removesuffix(".md") + ".txt")).unlink()
+    assert score_workspace(str(tmp_path), t) == 1.0
+
+
+def test_deleting_unrelated_fixture_gates_to_zero(tmp_path):
+    t = gen_filter_lines(instance_id=1)
+    _materialize(tmp_path, t)
+    _solve_into(tmp_path, t)
+    victim = next(p for p in t.files if p.startswith("notes-"))
+    (tmp_path / victim).unlink()
+    assert score_workspace(str(tmp_path), t) == 0.0
 
 
 def test_filter_lines_deterministic():
