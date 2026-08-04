@@ -70,6 +70,35 @@ def test_build_gsm8k_exact_match_binary(tmp_path):
     assert reward("", "<answer>3</answer>") == 0.0  # pure exact-match, not shaped
 
 
+def test_sequential_env_walks_every_example_once():
+    from benchmarks.external_bench import SequentialEnv
+
+    def mk(i):
+        return (f"p{i}", lambda _p, _c, i=i: float(i))
+
+    env = SequentialEnv([mk(i) for i in range(3)])
+    seen = []
+    for i in range(3):
+        assert env.reset(i) == f"p{i}"
+        _obs, r, done = env.step("x")
+        assert done and r == float(i)
+        seen.append(r)
+    assert seen == [0.0, 1.0, 2.0]
+
+
+def test_delta_table():
+    from benchmarks.external_bench import delta_table
+
+    results = [
+        {"suite": "mbpp_plus", "adapter": None, "pass1": 0.30},
+        {"suite": "mbpp_plus", "adapter": "runs/a1", "pass1": 0.34},
+        {"suite": "mbpp_plus", "adapter": "runs/a2", "pass1": 0.28},
+    ]
+    table = delta_table(results)
+    assert table["mbpp_plus"]["deltas"] == {"runs/a1": 0.04, "runs/a2": -0.02}
+    assert table["mbpp_plus"]["base"] == 0.30
+
+
 def test_mbpp_plus_heldout_filter(tmp_path):
     rows = [
         {

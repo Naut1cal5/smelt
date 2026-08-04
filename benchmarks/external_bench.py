@@ -116,7 +116,94 @@ def build_gsm8k(n: int = 200, path: Path | None = None) -> list[tuple]:
 
         return reward
 
-    return [
-        (PROMPT.format(q=r["question"]), make_exact(gold_answer(r["answer"])))
-        for r in rows
-    ]
+    return [(PROMPT.format(q=r["question"]), make_exact(gold_answer(r["answer"]))) for r in rows]
+
+
+# --- runner + report -------------------------------------------------------
+
+
+class SequentialEnv:
+    """Single-turn env that serves examples[seed] — every example exactly once when
+    the caller iterates seed=0..n-1 (unlike FnEnv's random pick)."""
+
+    def __init__(self, examples):
+        self.examples = examples
+
+    def reset(self, seed: int) -> str:
+        self._prompt, self._reward = self.examples[seed % len(self.examples)]
+        return self._prompt
+
+    def step(self, action: str):
+        return "", self._reward(self._prompt, action), True
+
+
+def run_suite(suite: str, model: str, adapter: str | None, max_tokens: int = 512) -> dict:
+    """GPU. Greedy pass@1 over every example; JSON result to runs/external/."""
+    import mlx.core as mx
+    from mlx.utils import tree_unflatten
+
+    from smelt.rollout import RolloutEngine
+    from smelt.trainer import TrainConfig, load_model
+
+    builders = {
+        "mbpp_plus": lambda: build_mbpp_plus(mbpp_plus_rows()),
+        "humaneval_plus": lambda: build_humaneval_plus(
+            fetch_rows("evalplus/humanevalplus", "default")
+        ),
+        "humaneval_fix": lambda: build_humaneval_fix(fetch_rows("bigcode/humanevalpack", "python")),
+        "gsm8k": lambda: build_gsm8k(),
+    }
+    examples = builders[suite]()
+    model_obj, tokenizer = load_model(TrainConfig(model=model))
+    if adapter:
+        weights = mx.load(str(Path(adapter) / "adapter.safetensors"))
+        model_obj.update(tree_unflatten(list(weights.items())))
+    engine = RolloutEngine(model_obj, tokenizer, max_tokens=max_tokens, temperature=0.0)
+    env = SequentialEnv(examples)
+    passes, per_task = 0, []
+    for i in range(len(examples)):
+        traj = engine.rollout_episode(env, seed=i, max_turns=1)
+        passes += traj.reward == 1.0
+        per_task.append(traj.reward)
+        print(f"{suite} {i + 1}/{len(examples)} pass={traj.reward == 1.0}")
+    result = {
+        "suite": suite,
+        "model": model,
+        "adapter": adapter,
+        "n": len(examples),
+        "pass1": passes / len(examples),
+        "per_task": per_task,
+    }
+    out = Path("runs/external")
+    out.mkdir(parents=True, exist_ok=True)
+    tag = Path(adapter).name if adapter else "base"
+    (out / f"{suite}-{tag}.json").write_text(json.dumps(result, indent=2))
+    return result
+
+
+def delta_table(results: list[dict]) -> dict:
+    """Deltas vs the adapter=None base per suite. DELTAS ONLY — never compare to
+    published absolute numbers (user rule)."""
+    by_suite: dict = {}
+    for r in results:
+        by_suite.setdefault(r["suite"], {"base": None, "deltas": {}})
+    for r in results:
+        if r["adapter"] is None:
+            by_suite[r["suite"]]["base"] = r["pass1"]
+    for r in results:
+        if r["adapter"] is not None:
+            base = by_suite[r["suite"]]["base"]
+            by_suite[r["suite"]]["deltas"][r["adapter"]] = round(r["pass1"] - base, 4)
+    return by_suite
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("suite", choices=["mbpp_plus", "humaneval_plus", "humaneval_fix", "gsm8k"])
+    ap.add_argument("--model", default="qwen3-1.7b")
+    ap.add_argument("--adapter", default=None)
+    ap.add_argument("--max-tokens", type=int, default=512)
+    a = ap.parse_args()
+    run_suite(a.suite, a.model, a.adapter, a.max_tokens)
