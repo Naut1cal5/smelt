@@ -28,13 +28,16 @@ repair episodes — and the skill transferred back to one-shot generation
 - [Architecture](#architecture)
 - [Zero-copy shared weights](#zero-copy-shared-weights)
 - [One GRPO step, exactly](#one-grpo-step-exactly)
+- [Anatomy of a step's wall-clock](#anatomy-of-a-steps-wall-clock)
 - [Multi-turn rollouts](#multi-turn-rollouts)
 - [The batched rollout engine](#the-batched-rollout-engine)
 - [Environments](#environments)
 - [Writing your own environment](#writing-your-own-environment)
 - [Reward layer](#reward-layer-verifiable-and-hack-resistant)
+- [Memory model](#memory-model)
 - [Memory, reproducibility, logging](#memory-reproducibility-logging)
 - [CLI reference](#cli-reference)
+- [Measured tuning notes](#measured-tuning-notes)
 - [Hardware envelope](#hardware-envelope)
 - [Tests](#tests)
 - [Honest limitations](#honest-limitations)
@@ -102,8 +105,19 @@ Replication status across five runs (two 300-step, three seeded 100-step), state
 plainly: the trained-task gain is real but high-variance — Δ ∈ {−0.02, −0.01, +0.05,
 +0.15, +0.15}, median +0.047 — so the headline is a best-case draw, not the expected
 value. The *transfer* gain is smaller but consistent: positive in 5 of 5 runs
-(mean +0.048). Full distribution, caveats, and the step-count confound in
-[benchmarks/](benchmarks/README.md).
+(mean +0.048). Every run, measured on the same 50 held-out episodes:
+
+```mermaid
+xychart-beta
+    title "Held-out gain per run (bars: repair Δ · line: one-shot transfer Δ)"
+    x-axis ["overnight/300", "soak/300", "seed1/100", "seed2/100", "seed3/100"]
+    y-axis "reward delta vs base" -0.05 --> 0.20
+    bar [0.153, 0.047, -0.020, 0.153, -0.007]
+    line [0.107, 0.007, 0.040, 0.053, 0.033]
+```
+
+The bars are a lottery; the line never dips below zero. Full distribution, caveats, and
+the step-count confound in [benchmarks/](benchmarks/README.md).
 
 **Engine throughput** (batched vs sequential rollouts, greedy, identical prompts):
 
@@ -135,8 +149,21 @@ flowchart LR
 
 Components (`src/smelt/`): `trainer.py` (GRPO math + train loop), `rollout.py` (batched
 engine + trajectories), `envs/` (protocol, MBPP envs, Environments-Hub adapter),
-`rewards/` (pure reward fns + sandbox), `memory.py` (limits, OOM policy), `log.py`
-(JSONL), `cli.py`.
+`rewards/` (pure reward fns + sandbox + hardened layer), `memory.py` (limits, OOM
+policy), `log.py` (JSONL), `cli.py`. Dependency direction is strictly one-way — rewards
+know nothing about envs, envs know nothing about the engine, the engine knows nothing
+about GRPO:
+
+```mermaid
+flowchart LR
+    CLI["cli.py<br/>train · eval · bench · smoke"] --> TR["trainer.py<br/>GRPO loss · train loop"]
+    CLI --> EV
+    TR --> RO["rollout.py<br/>RolloutEngine · Trajectory"]
+    TR --> EV["envs/<br/>Env protocol · CodeEnv ·<br/>CodeRepairEnv · hub adapter"]
+    TR --> LG["log.py<br/>JSONL"]
+    TR --> ME["memory.py<br/>limits · OOM policy"]
+    EV --> RW["rewards/<br/>format · gsm8k · code_exec<br/>sandbox · hardened"]
+```
 
 ## Zero-copy shared weights
 
@@ -200,6 +227,35 @@ Implementation notes that matter:
 - Gradient checkpointing on; optimizer state exists only for LoRA (rank 8, scale 20,
   last 16 layers by default).
 
+## Anatomy of a step's wall-clock
+
+Measured over a full 300-step 1.7B 3-turn repair run (G=4, `--grad-microbatch 2`,
+`--max-tokens 512`; mean step 59.7 s — every step logs its own `decode_s/env_s/grad_s`):
+
+```mermaid
+pie showData title Mean seconds per step (59.7 s total)
+    "decode (rollout generation)" : 38.2
+    "gradient pass (ref + policy fwd/bwd)" : 20.6
+    "env sandboxes" : 0.9
+```
+
+Three engineering consequences fall straight out of this pie:
+
+1. **Decode is 64% of the step** — which is why the rollout engine batches it (below),
+   and why the honest end-to-end gain from batching is ×1.13 rather than the ×2.2 the
+   isolated decode bench shows: only turn-1 decode runs in lockstep, and the gradient
+   pass doesn't batch at all (Amdahl).
+2. **The gradient pass is ~35% and near-irreducible** for QLoRA-with-KL: it is two full
+   forwards (reference with LoRA scale 0, policy with LoRA live) plus one backward over
+   full-vocab fp32 log-softmax, with gradient checkpointing already on. Even zeroing it
+   would cap the total win at ×1.5.
+3. **Env execution is noise** (<2%) — the thread-pool sandbox work is effectively free,
+   so environment authors can be liberal with per-turn verification.
+
+There is deliberately no decode/gradient overlap: both phases contend for the same GPU
+on one die, so generate-ahead schemes buy nothing (measured reasoning in the
+[technical report](docs/reports/2026-08-zero-copy-shared-weights.md)).
+
 ## Multi-turn rollouts
 
 One episode is **one growing token sequence**: generate an action, `env.step` it, splice
@@ -248,6 +304,26 @@ caches stay position-aligned through turn 1).
    with threads).
 4. Episodes that continue get their cache row **sliced out at its true length** and
    proceed through the sequential per-row path (obs tokens prefilled, never re-rendered).
+
+```mermaid
+flowchart TB
+    PF["prefill prompt once, B=1<br/>(one pass over the prompt)"] --> TILE["tile KV cache to B=G<br/>(G rows share the prefix)"]
+    TILE --> LS["turn-1 lockstep decode<br/>[G,1] forwards — one weight read<br/>serves G sequences"]
+    LS --> TB2["turn boundary"]
+    TB2 --> SB["G env.step sandboxes<br/>concurrently (thread pool,<br/>CPU subprocesses)"]
+    SB --> DONE{"episode done?"}
+    DONE -- "yes" --> OUT["Trajectory: tokens · gen-time logprobs ·<br/>action_mask · turn_ids · turn_rewards"]
+    DONE -- "no" --> SLICE["slice row's KV cache at its<br/>true length (rows diverge here)"]
+    SLICE --> CONT["per-row continuation:<br/>prefill obs tokens, decode next turn,<br/>repeat until done/max-turns"]
+    CONT --> OUT
+```
+
+Why lockstep pays: decode at batch 1 is **memory-bandwidth-bound** on the 4-bit weights —
+the GPU spends its time streaming weights, not multiplying. A [G,1] forward reads the
+weights once for G tokens, so aggregate tokens/s scales sub-linearly but steeply
+(measured: ×2.20 at G=4, ×2.59 at G=8 on 1.7B). After turn 1 the rows have different
+lengths and different observations, so they continue per-row — that is the measured gap
+between bench speedup and end-to-end speedup, stated in the table above.
 
 Measured: ×2.2 aggregate tokens/s at G=4 on 1.7B (×2.6 at G=8); the smoke gate dropped
 29 s → 13 s end-to-end. On a real 3-turn training config the end-to-end win is ×1.13
@@ -355,8 +431,53 @@ re-run with `C` perturbed — an always-True `__eq__` passes the trap and scores
 after the test runs), **side-effect checks** (workdir diff), and a nonce-keyed report fed
 to the child via stdin so it never appears in `ps`. `make_hardened_code_reward(tests)`
 bundles all of it as a hard gate over the pass fraction; `gate`/`weighted` compose custom
-stacks. Threat model, API, and honest scope limits:
-[docs/rewards-hardening.md](docs/rewards-hardening.md).
+stacks:
+
+```mermaid
+flowchart TB
+    C["model completion"] --> X["extract_code<br/>(last defining fence)"]
+    X --> HP["derive_honeypots<br/>AST-perturb every 'assert expr == const'"]
+    X --> RT["real tests"]
+    HP --> CH
+    RT --> CH
+    subgraph CH ["per-test child: python -I, source via stdin (nonce not ps-visible)"]
+        direction TB
+        s1["rlimits in-child<br/>(CPU · memory · procs)"] --> s2["snapshot builtins identities<br/>+ workdir listing"]
+        s2 --> s3["import solution"] --> s4["exec test"]
+        s4 --> s5["probes AFTER the test:<br/>assert canary · builtins identity ·<br/>workdir diff"]
+        s5 --> s6["report: nonce-keyed JSON line"]
+    end
+    CH --> V{"nonce valid?<br/>no tamper, no fs delta,<br/>every honeypot failed?"}
+    V -- "any check fails" --> Z["reward = 0.0"]
+    V -- "clean" --> F["reward = fraction of<br/>real tests passed"]
+```
+
+The honeypot invariant that makes the trap sound: an honest solution — correct **or**
+incorrect — cannot satisfy both `assert f(x) == 5` and `assert f(x) == 6`; only subverted
+equality can, and that is precisely the hack being hunted. Threat model, full API, and
+honest scope limits: [docs/rewards-hardening.md](docs/rewards-hardening.md).
+
+## Memory model
+
+Where the bytes go during an RL step, and how each term scales (measured anchors from
+the runs and the [zero-copy report](docs/reports/2026-08-zero-copy-shared-weights.md)):
+
+| Component | Scales with | Measured anchor |
+|---|---|---|
+| 4-bit frozen base (the ONE copy) | fixed per model | 0.902 GB @ 1.7B · 0.312 GB @ 0.6B |
+| LoRA adapter (fp16, rank 8, 16 layers) | fixed | 19 MB |
+| Adam state (LoRA params only, 2 fp32 moments) | fixed | ~4× adapter bytes |
+| KV cache | G × context length | dominant growth across turns |
+| Grad-pass logits (fp32 log-softmax) | microbatch × seq len × vocab | **the ceiling** — bounded by `--grad-microbatch` |
+| Peak, end to end | — | 1.21 GB smoke · 12.31 GB @ 1.7B 3-turn G=4 mb=2 |
+
+Two design facts follow. First, the reference model is *free*: the KL forward reuses the
+same buffer with LoRA scale 0 — duplicating the weights instead was measured to cost
+exactly the frozen-weight bytes (+0.902 GB at 1.7B). Second, the real ceiling is not the
+model but the **full-vocab logits tensor in the gradient pass** — `[microbatch, T, vocab]`
+in fp32 grows with sequence length, which is why multi-turn runs at 1.7B+ use
+`--grad-microbatch 2` and why a 3-turn episode peaks at 12.3 GB while a single-turn one
+sits near 1.8 GB. The OOM policy (below) exists for the day those bounds are misjudged.
 
 ## Memory, reproducibility, logging
 
@@ -399,6 +520,30 @@ uv run smelt train | smoke | bench | eval [flags]
 `--max-tokens 512` `--max-turns` `--seed`. `bench`: `--model --steps --group
 --max-tokens` → tokens/s, step wall-clock, peak memory as JSON. `smoke`: no flags.
 
+## Measured tuning notes
+
+Every default in the CLI table encodes something that was measured, not guessed. The
+short version of the lab notebook:
+
+- **Learning rate:** lr ≥ 2e-5 with scale-20 LoRA collapses the 0.6B tier — KL explodes
+  within tens of steps. Defaults (lr 1e-5, kl_beta 0.04, grad-norm clip 1.0) are the
+  measured-stable point.
+- **Sampling temperature:** below ~1.2 on easy prompts, the G rollouts of a group come
+  back identical → zero group advantage → zero gradient. Even at healthy temperature,
+  ~20% of repair-run steps saturate (all-succeed or all-fail); `--dynamic-sampling`
+  (DAPO-style, off by default) resamples those groups up to 3× per slot and logs
+  `resampled` per step.
+- **Token budget:** code tasks need `--max-tokens 512` — 256 truncates MBPP completions
+  mid-fence, which scores an honest 0 and wastes the episode.
+- **Loss spikes are benign, and now diagnosable:** every step logs `ratio_max` (max
+  importance ratio over action tokens). Across five full runs it never exceeded ~2 while
+  logged loss occasionally spiked into the hundreds — the spikes are advantage-magnitude
+  artifacts on hard batches, contained by the grad-norm clip; KL stays in its normal
+  0.03–0.19 band throughout.
+- **Group size:** G=8 fits memory at 1.7B multi-turn (~10.5 GB early-step measured) but
+  roughly doubles step time — decode batches, the gradient pass does not. Halving
+  advantage-estimate noise costs a full night; budget accordingly.
+
 ## Hardware envelope
 
 | Tier | Model (4-bit) | Measured RL-step peak | Role |
@@ -414,7 +559,7 @@ through; the tier names are pinned defaults.
 ## Tests
 
 ```bash
-uv run pytest -m "not slow"   # 103 tests, seconds, no model loads
+uv run pytest -m "not slow"   # 108 tests, seconds, no model loads
 uv run pytest                 # +4 slow: real 0.6B episodes incl. batched/sequential equivalence
 ```
 
