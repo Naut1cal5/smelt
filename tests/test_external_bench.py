@@ -3,9 +3,71 @@
 import json
 
 from benchmarks.external_bench import (
+    build_gsm8k,
+    build_humaneval_fix,
+    build_humaneval_plus,
+    build_mbpp_plus,
     fetch_rows,
     mbpp_plus_rows,
 )
+
+MBPP_ROW = {
+    "task_id": 300,
+    "prompt": "Write a function f that returns 1.",
+    "code": "def f():\n    return 1\n",
+    "test_imports": [],
+    "test_list": ["assert f() == 1"],
+    "test": "assert f() == 1\nassert f() == 1",
+}
+HE_ROW = {
+    "task_id": "HumanEval/0",
+    "prompt": 'def f(x):\n    """Return x."""\n',
+    "entry_point": "f",
+    "test": "def check(candidate):\n    assert candidate(1) == 1\n",
+}
+FIX_ROW = {
+    "task_id": "Python/0",
+    "declaration": "def f(x):\n",
+    "buggy_solution": "    return x + 1\n",
+    "entry_point": "f",
+    "test": "def check(f):\n    assert f(1) == 1\n",
+    "example_test": "assert f(1) == 1",
+}
+
+
+def test_build_mbpp_plus_prompts_match_code_env_style():
+    ex = build_mbpp_plus([MBPP_ROW])
+    (prompt, reward) = ex[0]
+    assert "```python code block" in prompt and MBPP_ROW["prompt"] in prompt
+    assert reward("", "```python\ndef f():\n    return 1\n```") == 1.0
+    assert reward("", "```python\ndef f():\n    return 2\n```") == 0.0
+
+
+def test_build_humaneval_plus_invokes_check():
+    ex = build_humaneval_plus([HE_ROW])
+    (prompt, reward) = ex[0]
+    assert "def f(x):" in prompt
+    assert reward("", "```python\ndef f(x):\n    return x\n```") == 1.0
+    assert reward("", "```python\ndef f(x):\n    return x + 1\n```") == 0.0
+
+
+def test_build_humaneval_fix_shows_bug_and_scores_fix():
+    ex = build_humaneval_fix([FIX_ROW])
+    (prompt, reward) = ex[0]
+    assert "return x + 1" in prompt  # buggy code shown
+    assert reward("", "```python\ndef f(x):\n    return x\n```") == 1.0
+    assert reward("", "```python\ndef f(x):\n    return x + 1\n```") == 0.0
+
+
+def test_build_gsm8k_exact_match_binary(tmp_path):
+    rows = [{"question": "1+1?", "answer": "2\n#### 2"}]
+    p = tmp_path / "test.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    ex = build_gsm8k(n=1, path=p)
+    (prompt, reward) = ex[0]
+    assert "<answer>" in prompt
+    assert reward("", "thinking... <answer>2</answer>") == 1.0
+    assert reward("", "<answer>3</answer>") == 0.0  # pure exact-match, not shaped
 
 
 def test_mbpp_plus_heldout_filter(tmp_path):
