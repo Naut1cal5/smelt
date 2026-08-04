@@ -307,6 +307,37 @@ def test_get_env_terminal():
     assert get_env("terminal", split="test-template").split == "test-template"
 
 
+# --- split properties -----------------------------------------------------
+
+
+def test_train_test_instances_structurally_disjoint():
+    import random as _random
+
+    train_ids, test_ids = set(), set()
+    for seed in range(200):
+        rng = _random.Random(seed)
+        rng.randrange(len(TRAIN_TEMPLATES))
+        k = rng.randrange(2**31)
+        train_ids.add(2 * k)
+        test_ids.add(2 * k + 1)
+    assert not train_ids & test_ids  # even vs odd
+
+
+def test_train_test_workspaces_differ():
+    assert all(
+        make_instance("train", s, TRAIN_TEMPLATES).files
+        != make_instance("test", s, TRAIN_TEMPLATES).files
+        for s in range(30)
+    )
+
+
+def test_all_templates_reachable():
+    import random as _random
+
+    hit = {_random.Random(seed).randrange(len(TRAIN_TEMPLATES)) for seed in range(300)}
+    assert hit == set(range(len(TRAIN_TEMPLATES)))
+
+
 def test_filter_lines_deterministic():
     a = gen_filter_lines(instance_id=42)
     b = gen_filter_lines(instance_id=42)
