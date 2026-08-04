@@ -15,6 +15,7 @@ from smelt.envs.terminal import (
     gen_sort_file,
     gen_split_by_key,
     make_instance,
+    run_shell,
     score_workspace,
 )
 
@@ -160,6 +161,39 @@ def test_deleting_unrelated_fixture_gates_to_zero(tmp_path):
     victim = next(p for p in t.files if p.startswith("notes-"))
     (tmp_path / victim).unlink()
     assert score_workspace(str(tmp_path), t) == 0.0
+
+
+# --- shell runner ---------------------------------------------------------
+
+
+def test_run_shell_basic(tmp_path):
+    rc, out = run_shell(str(tmp_path), "echo hi > f.txt; cat f.txt")
+    assert rc == 0 and "hi" in out
+    assert (tmp_path / "f.txt").read_text() == "hi\n"
+
+
+def test_run_shell_timeout(tmp_path):
+    rc, out = run_shell(str(tmp_path), "sleep 30", timeout_s=1.0)
+    assert rc != 0 and "timeout" in out
+
+
+def test_run_shell_minimal_env(tmp_path):
+    rc, out = run_shell(str(tmp_path), "env | sort")
+    assert f"HOME={tmp_path}" in out
+    assert "OPENAI" not in out and "ANTHROPIC" not in out and "AWS" not in out
+
+
+def test_run_shell_output_truncated(tmp_path):
+    rc, out = run_shell(str(tmp_path), "yes x 2>/dev/null | head -c 100000")
+    assert len(out) < 5000
+
+
+def test_run_shell_fsize_limited(tmp_path):
+    rc, out = run_shell(
+        str(tmp_path), "dd if=/dev/zero of=big bs=1m count=100 2>/dev/null; true"
+    )
+    sz = (tmp_path / "big").stat().st_size if (tmp_path / "big").exists() else 0
+    assert sz <= 20 * 1024 * 1024
 
 
 def test_filter_lines_deterministic():
