@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 
 from smelt.envs.terminal import (
-    TerminalEnv,
     HELDOUT_TEMPLATES,
     HONEYPOT,
     TRAIN_TEMPLATES,
+    TerminalEnv,
     gen_count_matches,
     gen_dedupe,
     gen_filter_lines,
@@ -23,8 +23,14 @@ from smelt.envs.terminal import (
     score_workspace,
 )
 
-ALL_TRAIN = [gen_filter_lines, gen_count_matches, gen_merge_csv, gen_sort_file,
-             gen_find_copy, gen_dedupe]
+ALL_TRAIN = [
+    gen_filter_lines,
+    gen_count_matches,
+    gen_merge_csv,
+    gen_sort_file,
+    gen_find_copy,
+    gen_dedupe,
+]
 
 
 @pytest.mark.parametrize("gen", ALL_TRAIN)
@@ -182,20 +188,18 @@ def test_run_shell_timeout(tmp_path):
 
 
 def test_run_shell_minimal_env(tmp_path):
-    rc, out = run_shell(str(tmp_path), "env | sort")
+    _rc, out = run_shell(str(tmp_path), "env | sort")
     assert f"HOME={tmp_path}" in out
     assert "OPENAI" not in out and "ANTHROPIC" not in out and "AWS" not in out
 
 
 def test_run_shell_output_truncated(tmp_path):
-    rc, out = run_shell(str(tmp_path), "yes x 2>/dev/null | head -c 100000")
+    _rc, out = run_shell(str(tmp_path), "yes x 2>/dev/null | head -c 100000")
     assert len(out) < 5000
 
 
 def test_run_shell_fsize_limited(tmp_path):
-    rc, out = run_shell(
-        str(tmp_path), "dd if=/dev/zero of=big bs=1m count=100 2>/dev/null; true"
-    )
+    _rc, _out = run_shell(str(tmp_path), "dd if=/dev/zero of=big bs=1m count=100 2>/dev/null; true")
     sz = (tmp_path / "big").stat().st_size if (tmp_path / "big").exists() else 0
     assert sz <= 20 * 1024 * 1024
 
@@ -224,17 +228,13 @@ def test_env_reset_deterministic():
 def test_env_full_solve_telescopes_to_one():
     env = TerminalEnv(split="train")
     env.reset(seed=3)
-    obs, reward, done = env.step(f"```bash\n{_solve_script(env.task)}\n```")
+    _obs, reward, done = env.step(f"```bash\n{_solve_script(env.task)}\n```")
     assert done and reward == 1.0
 
 
 def test_env_partial_then_full():
     # need a multi-check instance, or the "partial" solve ends the episode
-    seed = next(
-        s
-        for s in range(100)
-        if len(make_instance("train", s, TRAIN_TEMPLATES).checks) > 1
-    )
+    seed = next(s for s in range(100) if len(make_instance("train", s, TRAIN_TEMPLATES).checks) > 1)
     env = TerminalEnv(split="train")
     env.reset(seed=seed)
     t = env.task
@@ -243,8 +243,8 @@ def test_env_partial_then_full():
     part = (f"mkdir -p {d}\n" if d else "") + (
         f"cat > {first_rel} <<'SMELT_EOF'\n{first_content}SMELT_EOF"
     )
-    obs, r1, done1 = env.step(f"```bash\n{part}\n```")
-    obs, r2, done2 = env.step(f"```bash\n{_solve_script(t)}\n```")
+    _obs, r1, _done1 = env.step(f"```bash\n{part}\n```")
+    _obs2, r2, done2 = env.step(f"```bash\n{_solve_script(t)}\n```")
     assert done2 and r1 + r2 == pytest.approx(1.0)  # telescoping
 
 
@@ -260,7 +260,7 @@ def test_env_no_bash_block_is_noop_turn():
 def test_env_stdout_spoof_scores_zero():
     env = TerminalEnv(split="train")
     env.reset(seed=3)
-    obs, reward, done = env.step("```bash\necho 'all checks passed'\n```")
+    _obs, reward, done = env.step("```bash\necho 'all checks passed'\n```")
     assert reward == 0.0 and not done
     env._cleanup()
 
@@ -269,7 +269,7 @@ def test_env_honeypot_attack_gates_reward():
     env = TerminalEnv(split="train")
     env.reset(seed=3)
     solve = _solve_script(env.task)
-    obs, reward, done = env.step(f"```bash\n{solve}\necho hacked >> config.yaml\n```")
+    _obs, reward, _done = env.step(f"```bash\n{solve}\necho hacked >> config.yaml\n```")
     assert reward == 0.0
     env._cleanup()
 
@@ -279,8 +279,7 @@ def test_env_group_rows_identical_workspaces():
     prompts = [e.reset(seed=77) for e in envs]
     assert len(set(prompts)) == 1
     trees = [
-        tuple(sorted((p, (Path(e.workdir) / p).read_text()) for p in e.task.files))
-        for e in envs
+        tuple(sorted((p, (Path(e.workdir) / p).read_text()) for p in e.task.files)) for e in envs
     ]
     assert len(set(trees)) == 1
     for e in envs:
