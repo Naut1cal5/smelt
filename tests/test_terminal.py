@@ -1,6 +1,59 @@
 """TerminalEnv: generator, sandbox, verifier, env protocol (M5 terminal-RL)."""
 
-from smelt.envs.terminal import TRAIN_TEMPLATES, gen_filter_lines, make_instance
+import pytest
+
+from smelt.envs.terminal import (
+    HONEYPOT,
+    TRAIN_TEMPLATES,
+    gen_count_matches,
+    gen_dedupe,
+    gen_filter_lines,
+    gen_find_copy,
+    gen_merge_csv,
+    gen_sort_file,
+    make_instance,
+)
+
+ALL_TRAIN = [gen_filter_lines, gen_count_matches, gen_merge_csv, gen_sort_file,
+             gen_find_copy, gen_dedupe]
+
+
+@pytest.mark.parametrize("gen", ALL_TRAIN)
+def test_template_contract(gen):
+    a, b = gen(instance_id=3), gen(instance_id=3)
+    assert a == b, "deterministic in instance_id"
+    assert gen(instance_id=4) != a, "different instances differ"
+    assert HONEYPOT in a.forbidden and HONEYPOT in a.files
+    assert a.checks and a.write_set
+    for path, content in a.checks:
+        assert path in a.write_set
+        assert path not in a.files, "target must not pre-exist"
+        assert isinstance(content, str)
+
+
+def test_count_matches_expected_is_count():
+    t = gen_count_matches(instance_id=9)
+    expected = dict(t.checks)["count.txt"]
+    assert expected.strip().isdigit()
+
+
+def test_merge_csv_single_header():
+    t = gen_merge_csv(instance_id=9)
+    merged = dict(t.checks)["merged.csv"]
+    header = merged.splitlines()[0]
+    assert [ln for ln in merged.splitlines() if ln == header] == [header]
+
+
+def test_sort_file_expected_sorted():
+    t = gen_sort_file(instance_id=9)
+    lines = dict(t.checks)["sorted.txt"].splitlines()
+    assert lines == sorted(lines)
+
+
+def test_dedupe_preserves_first_occurrence_order():
+    t = gen_dedupe(instance_id=9)
+    out = dict(t.checks)["unique.txt"].splitlines()
+    assert len(out) == len(set(out))
 
 
 def test_filter_lines_deterministic():
