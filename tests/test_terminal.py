@@ -3,6 +3,7 @@
 import pytest
 
 from smelt.envs.terminal import (
+    HELDOUT_TEMPLATES,
     HONEYPOT,
     TRAIN_TEMPLATES,
     gen_count_matches,
@@ -10,7 +11,9 @@ from smelt.envs.terminal import (
     gen_filter_lines,
     gen_find_copy,
     gen_merge_csv,
+    gen_rename_tree,
     gen_sort_file,
+    gen_split_by_key,
     make_instance,
 )
 
@@ -54,6 +57,34 @@ def test_dedupe_preserves_first_occurrence_order():
     t = gen_dedupe(instance_id=9)
     out = dict(t.checks)["unique.txt"].splitlines()
     assert len(out) == len(set(out))
+
+
+@pytest.mark.parametrize("gen", [gen_rename_tree, gen_split_by_key])
+def test_heldout_contract(gen):
+    a, b = gen(instance_id=3), gen(instance_id=3)
+    assert a == b
+    assert HONEYPOT in a.forbidden
+    assert a.checks and a.write_set
+
+
+def test_rename_tree_targets_mirror_sources():
+    t = gen_rename_tree(instance_id=5)
+    for path, content in t.checks:
+        assert path.endswith(".md")
+        src = path.removesuffix(".md") + ".txt"
+        assert src in t.files and t.files[src] == content
+        assert src in t.write_set  # deleting the source is licensed
+
+
+def test_split_by_key_partitions_all_rows():
+    t = gen_split_by_key(instance_id=5)
+    total = sum(len(c.splitlines()) for _, c in t.checks)
+    assert total == len(t.files["records.csv"].splitlines()) - 1  # minus header
+
+
+def test_heldout_templates_registered():
+    assert len(HELDOUT_TEMPLATES) == 2
+    assert not set(HELDOUT_TEMPLATES) & set(TRAIN_TEMPLATES)
 
 
 def test_filter_lines_deterministic():
