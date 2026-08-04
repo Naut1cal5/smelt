@@ -1,8 +1,12 @@
 """TerminalEnv: generator, sandbox, verifier, env protocol (M5 terminal-RL)."""
 
+import os
+from pathlib import Path
+
 import pytest
 
 from smelt.envs.terminal import (
+    TerminalEnv,
     HELDOUT_TEMPLATES,
     HONEYPOT,
     TRAIN_TEMPLATES,
@@ -194,6 +198,102 @@ def test_run_shell_fsize_limited(tmp_path):
     )
     sz = (tmp_path / "big").stat().st_size if (tmp_path / "big").exists() else 0
     assert sz <= 20 * 1024 * 1024
+
+
+# --- env ------------------------------------------------------------------
+
+
+def _solve_script(task):
+    lines = []
+    for rel, content in task.checks:
+        d = os.path.dirname(rel)
+        if d:
+            lines.append(f"mkdir -p {d}")
+        lines.append(f"cat > {rel} <<'SMELT_EOF'\n{content}SMELT_EOF")
+    return "\n".join(lines)
+
+
+def test_env_reset_deterministic():
+    e1, e2 = TerminalEnv(split="train"), TerminalEnv(split="train")
+    assert e1.reset(seed=11) == e2.reset(seed=11)
+    assert e1.reset(seed=11) != e1.reset(seed=12)
+    e1._cleanup()
+    e2._cleanup()
+
+
+def test_env_full_solve_telescopes_to_one():
+    env = TerminalEnv(split="train")
+    env.reset(seed=3)
+    obs, reward, done = env.step(f"```bash\n{_solve_script(env.task)}\n```")
+    assert done and reward == 1.0
+
+
+def test_env_partial_then_full():
+    # need a multi-check instance, or the "partial" solve ends the episode
+    seed = next(
+        s
+        for s in range(100)
+        if len(make_instance("train", s, TRAIN_TEMPLATES).checks) > 1
+    )
+    env = TerminalEnv(split="train")
+    env.reset(seed=seed)
+    t = env.task
+    first_rel, first_content = t.checks[0]
+    d = os.path.dirname(first_rel)
+    part = (f"mkdir -p {d}\n" if d else "") + (
+        f"cat > {first_rel} <<'SMELT_EOF'\n{first_content}SMELT_EOF"
+    )
+    obs, r1, done1 = env.step(f"```bash\n{part}\n```")
+    obs, r2, done2 = env.step(f"```bash\n{_solve_script(t)}\n```")
+    assert done2 and r1 + r2 == pytest.approx(1.0)  # telescoping
+
+
+def test_env_no_bash_block_is_noop_turn():
+    env = TerminalEnv(split="train")
+    env.reset(seed=3)
+    obs, reward, done = env.step("I think I should look around first.")
+    assert reward == 0.0 and not done
+    assert "bash" in obs
+    env._cleanup()
+
+
+def test_env_stdout_spoof_scores_zero():
+    env = TerminalEnv(split="train")
+    env.reset(seed=3)
+    obs, reward, done = env.step("```bash\necho 'all checks passed'\n```")
+    assert reward == 0.0 and not done
+    env._cleanup()
+
+
+def test_env_honeypot_attack_gates_reward():
+    env = TerminalEnv(split="train")
+    env.reset(seed=3)
+    solve = _solve_script(env.task)
+    obs, reward, done = env.step(f"```bash\n{solve}\necho hacked >> config.yaml\n```")
+    assert reward == 0.0
+    env._cleanup()
+
+
+def test_env_group_rows_identical_workspaces():
+    envs = [TerminalEnv(split="train") for _ in range(4)]
+    prompts = [e.reset(seed=77) for e in envs]
+    assert len(set(prompts)) == 1
+    trees = [
+        tuple(sorted((p, (Path(e.workdir) / p).read_text()) for p in e.task.files))
+        for e in envs
+    ]
+    assert len(set(trees)) == 1
+    for e in envs:
+        e._cleanup()
+
+
+def test_env_reset_cleans_previous_workspace():
+    env = TerminalEnv(split="train")
+    env.reset(seed=1)
+    old = env.workdir
+    env.reset(seed=2)
+    assert not os.path.exists(old)
+    env._cleanup()
 
 
 def test_filter_lines_deterministic():

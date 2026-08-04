@@ -4,7 +4,10 @@ parent process only. Spec: docs/superpowers/specs/2026-08-04-terminal-rl-design.
 
 import os
 import random
+import re
+import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -328,3 +331,58 @@ def make_instance(split: str, seed: int, templates) -> TaskInstance:
     k = rng.randrange(2**31)
     instance_id = 2 * k + (1 if split == "test" else 0)
     return template(instance_id=instance_id)
+
+
+_BLOCK_RE = re.compile(r"```(?:bash|sh)\n(.*?)```", re.DOTALL)
+_NO_BLOCK_OBS = (
+    "No ```bash block found in your reply. Reply with exactly one ```bash code block "
+    "containing the shell script to run."
+)
+
+
+class TerminalEnv:
+    """Generated terminal tasks over a sandboxed sh. Per-turn reward = delta of the
+    gated check fraction -> episode return telescopes to the final score (CodeRepair
+    precedent). Splits: train / test (seed-held-out) / test-template (held-out
+    templates). Observations are open-book: the workspace is fully inspectable by
+    design, so no redaction is needed; ground truth lives only in this process."""
+
+    def __init__(self, split: str = "train", timeout_s: float = 10.0):
+        if split not in ("train", "test", "test-template"):
+            raise ValueError(f"unknown split {split!r}")
+        self.split = split
+        self.timeout_s = timeout_s
+        self.workdir: str | None = None
+        self.task: TaskInstance | None = None
+
+    def _cleanup(self):
+        if self.workdir and os.path.exists(self.workdir):
+            shutil.rmtree(self.workdir, ignore_errors=True)
+
+    def reset(self, seed: int) -> str:
+        self._cleanup()
+        templates = (
+            HELDOUT_TEMPLATES if self.split == "test-template" else TRAIN_TEMPLATES
+        )
+        self.task = make_instance(self.split, seed, templates)
+        self.workdir = tempfile.mkdtemp(prefix="smelt-term-")
+        for rel, content in self.task.files.items():
+            p = Path(self.workdir) / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+        self._prev = 0.0
+        return self.task.prompt
+
+    def step(self, action: str) -> tuple[str, float, bool]:
+        m = _BLOCK_RE.search(action)
+        if not m:
+            return _NO_BLOCK_OBS, 0.0, False
+        rc, out = run_shell(self.workdir, m.group(1), self.timeout_s)
+        frac = score_workspace(self.workdir, self.task)
+        reward, self._prev = frac - self._prev, frac
+        if frac == 1.0:
+            self._cleanup()
+            return "", reward, True
+        n = len(self.task.checks)
+        obs = f"exit={rc}\n{out}\nchecks passed: {int(frac * n)}/{n}"
+        return obs, reward, False
