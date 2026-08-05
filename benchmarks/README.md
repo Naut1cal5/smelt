@@ -242,6 +242,56 @@ clear +0.05, so the next investment is the task/reward signal (harder envs, curr
 the hardened reward layer), not engine surgery. Raw: `runs/repair-seed{1,2,3}/log.jsonl`,
 `runs/eval-{repair,code}-seed{1,2,3}.log`.
 
+## Dynamic-sampling A/B — negative result (2026-08-04)
+
+Seed-matched A/B of `--dynamic-sampling` (DAPO-style resampling of saturated
+zero-advantage groups, up to 3 tries): reran seeds 1/2/3 × 100 steps with the flag ON,
+everything else identical to the 3-seed baseline above; same 50-episode held-out evals.
+
+| seed | repair (no DS) | repair (DS) | Δ | one-shot (no DS) | one-shot (DS) | Δ |
+|---|---|---|---|---|---|---|
+| 1 | 0.520 | 0.593 | +0.073 | 0.527 | 0.547 | +0.020 |
+| 2 | 0.693 | 0.487 | **−0.207** | 0.540 | 0.453 | −0.087 |
+| 3 | 0.533 | 0.580 | +0.047 | 0.520 | 0.527 | +0.007 |
+
+- **The feature was active, so the A/B is informative**: `resampled > 0` on 85–90% of
+  steps in every run (mean ≈ 2.5 resamples/step, max 6).
+- **It did not help**: repair Δ mean −0.029 (median +0.047), one-shot Δ mean −0.020
+  (median +0.007) — the deltas sit inside the seed-noise band established above, and
+  the largest single effect is a big loss (seed 2, whose no-DS draw was a lottery
+  winner at 0.693).
+- **It costs ~2× wall-clock for the same step count**: mean step 105–108s (DS) vs
+  46–58s (baseline); per equal *compute* DS is strictly worse here. (Step times were
+  nearly identical across all three DS runs, including two on an otherwise idle
+  machine — the cost is the extra rollouts, not background load.)
+- Notable: DS seed-2 one-shot (0.453) landed *below base* (0.487) — the first negative
+  transfer delta in the project (previously positive 5/5). One more reason to treat
+  small per-seed transfer deltas as noise-dominated at n=1.
+
+**Conclusion**: keep `--dynamic-sampling` default OFF; reclaiming saturated steps does
+not buy held-out reward on repair at this scale and doubles step time. Consistent with
+the decision-gate outcome above: the frontier is the task/reward signal, not trainer
+mechanics. Runs: peaks 12.29/12.29/12.26 GB, zero engine errors, watchdog never fired.
+Raw: `runs/repair-ds-seed{1,2,3}/log.jsonl`, `runs/eval-{repair,code}-repair-ds-seed{1,2,3}.log`,
+`runs/phase0-orchestrator.log`.
+
+## G=8 single-run comparison — indicative only, n=1 (2026-08-04)
+
+One dedicated G=8 run (`repair-g8-s1`: `--group 8`, seed 1, no DS, otherwise the seed
+config) vs the G=4 seed distribution. **Single draw — anecdote, not a claim.**
+
+| | repair (held-out) | one-shot |
+|---|---|---|
+| G=4 seeds {1,2,3} | 0.520 / 0.693 / 0.533 | 0.527 / 0.540 / 0.520 |
+| base | 0.540 | 0.487 |
+| `repair-g8-s1` (n=1) | 0.540 | **0.420** |
+
+Repair lands at base, inside the G=4 spread; one-shot lands *below* base and below the
+entire G=4 spread. Nothing here motivates spending nights on more G=8 seeds. Memory
+surprise: peak 12.31GB — the probe's 13–14GB projection never materialized over 100
+steps (the probe extrapolated from early-step growth that plateaus). Step time ≈2×
+G=4 as expected. Raw: `runs/repair-g8-s1/log.jsonl`, `runs/eval-{repair,code}-repair-g8-s1.log`.
+
 ## Zero-copy shared weights — measured (2026-08-03)
 
 One 4-bit weight buffer serves rollout policy, trainer base, and GRPO reference
