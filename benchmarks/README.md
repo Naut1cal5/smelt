@@ -272,8 +272,7 @@ everything else identical to the 3-seed baseline above; same 50-episode held-out
 not buy held-out reward on repair at this scale and doubles step time. Consistent with
 the decision-gate outcome above: the frontier is the task/reward signal, not trainer
 mechanics. Runs: peaks 12.29/12.29/12.26 GB, zero engine errors, watchdog never fired.
-Raw: `runs/repair-ds-seed{1,2,3}/log.jsonl`, `runs/eval-{repair,code}-repair-ds-seed{1,2,3}.log`,
-`runs/phase0-orchestrator.log`.
+Raw: `runs/repair-ds-seed{1,2,3}/log.jsonl`, `runs/eval-{repair,code}-repair-ds-seed{1,2,3}.log`.
 
 ## G=8 single-run comparison — indicative only, n=1 (2026-08-04)
 

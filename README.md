@@ -9,9 +9,10 @@
 
 smelt runs **GRPO** reinforcement learning against verifiable rewards and pluggable task
 **environments** to specialize small local models (0.6B–4B) on a consumer MacBook,
-overnight, in ≤16 GB of unified memory. Episodes are true multi-turn tool loops
-(propose → observe → repair), the trained artifact is a ~19 MB LoRA adapter, and the
-whole stack is `uv sync` + a Mac. No CUDA, no Docker, no cloud.
+overnight, in ≤16 GB of unified memory. Episodes are true multi-turn tool loops —
+propose → observe → repair code against real test feedback, or drive a sandboxed shell
+to a verified end-state — the trained artifact is a ~19 MB LoRA adapter, and the whole
+stack is `uv sync` + a Mac. No CUDA, no Docker, no cloud.
 
 Headline result (measured, held-out, reproducible): one overnight run taught Qwen3-1.7B
 to *repair its own code from test feedback* — **0.540 → 0.693** on 50 held-out MBPP
@@ -32,8 +33,10 @@ repair episodes — and the skill transferred back to one-shot generation
 - [Multi-turn rollouts](#multi-turn-rollouts)
 - [The batched rollout engine](#the-batched-rollout-engine)
 - [Environments](#environments)
+- [The terminal environment](#the-terminal-environment)
 - [Writing your own environment](#writing-your-own-environment)
 - [Reward layer](#reward-layer-verifiable-and-hack-resistant)
+- [External benchmarks](#external-benchmarks)
 - [Memory model](#memory-model)
 - [Memory, reproducibility, logging](#memory-reproducibility-logging)
 - [CLI reference](#cli-reference)
@@ -104,8 +107,10 @@ Two findings worth the ink:
 Replication status across five runs (two 300-step, three seeded 100-step), stated
 plainly: the trained-task gain is real but high-variance — Δ ∈ {−0.02, −0.01, +0.05,
 +0.15, +0.15}, median +0.047 — so the headline is a best-case draw, not the expected
-value. The *transfer* gain is smaller but consistent: positive in 5 of 5 runs
-(mean +0.048). Every run, measured on the same 50 held-out episodes:
+value. The *transfer* gain is smaller but consistent: positive in 5 of 5
+standard-recipe runs (mean +0.048) — though an ablation arm later produced the first
+negative transfer draw (below), sharpening the lesson that per-seed deltas at n=1 are
+noise. Every standard run, measured on the same 50 held-out episodes:
 
 ```mermaid
 xychart-beta
@@ -118,6 +123,31 @@ xychart-beta
 
 The bars are a lottery; the line never dips below zero. Full distribution, caveats, and
 the step-count confound in [benchmarks/](benchmarks/README.md).
+
+**Ablations, measured and kept (2026-08-04).** Two trainer-side ideas went through
+seed-matched comparisons against the recipe above; neither earned its keep, and both
+stay recorded:
+
+- **Dynamic sampling** (DAPO-style resampling of saturated zero-advantage groups,
+  `--dynamic-sampling`): the three 100-step seed runs rerun with the flag ON, everything
+  else identical. The mechanism engaged hard — `resampled > 0` on 85–90% of steps
+  (mean ≈ 2.5 resamples/step) — yet held-out deltas were noise at ~2× wall-clock per
+  step. Per equal compute it is strictly worse here; the flag stays available and off.
+
+  | seed | repair, no-DS → DS | one-shot, no-DS → DS |
+  |---|---|---|
+  | 1 | 0.520 → 0.593 | 0.527 → 0.547 |
+  | 2 | 0.693 → 0.487 | 0.540 → 0.453 |
+  | 3 | 0.533 → 0.580 | 0.520 → 0.527 |
+
+  Repair Δ mean −0.029 (median +0.047); transfer Δ mean −0.020. The DS seed-2 one-shot
+  (0.453, below the 0.487 base) is the first negative transfer delta measured in this
+  project — small per-seed deltas prove nothing in either direction.
+
+- **G=8 groups** (one dedicated run — n=1, an anecdote by policy): repair 0.540 (equal
+  to base, inside the G=4 seed spread {0.520, 0.693, 0.533}); one-shot 0.420 (below
+  base), at ~2× step time. Useful measured bonus: the full-run peak stayed at 12.31 GB —
+  early-step memory growth plateaus, so G=8's cost is time, not memory.
 
 **Engine throughput** (batched vs sequential rollouts, greedy, identical prompts):
 
@@ -354,6 +384,7 @@ from the same problem. Everything trains through this protocol via the single fa
 | `gsm8k` | single-turn | grade-school math, `0.9·exact_match + 0.1·format`, gold from raw JSONL |
 | `code` | single-turn | MBPP + sandboxed execution; reward = fraction of asserts passing |
 | `code-repair` | **multi-turn** | propose → first failing test + redacted traceback → fix (up to `--max-turns`) |
+| `terminal` | **multi-turn** | generated shell tasks in a sandboxed workspace; end-state verifier with honeypot / stray-file / deletion gates |
 | `hub:<env-id>` | adapter | any [verifiers](https://github.com/willccbb/verifiers)-style Environments-Hub env (optional `smelt[hub]` extra) |
 
 **CodeEnv / CodeRepairEnv details.** MBPP fetched with stdlib urllib, cached at
@@ -372,6 +403,61 @@ optional adapter, per-episode rewards + JSON summary. Episode *i* uses seed
 uv run smelt eval --env code-repair --model qwen3-1.7b --episodes 50 --max-turns 3 \
                   --adapter runs/repair
 ```
+
+## The terminal environment
+
+`--reward terminal` trains a model to drive a POSIX shell: read a task, inspect a small
+file workspace, and produce it into a verified end-state. The recipe shape follows the
+generated-environments line of work (difficulty-controlled task generators + programmatic
+verifiers), rebuilt for a Mac: no Docker, no images — a tmpdir *is* the machine.
+
+```mermaid
+flowchart TB
+    GEN["generator: template × instance id<br/>fixtures + ground truth (parent-held)"] --> WS["workspace: mkdtemp()<br/>task files + honeypot + distractors"]
+    WS --> A
+    subgraph turn["one turn (≤ --max-turns)"]
+        A["model replies with one ```bash script"] --> SH["/bin/sh -c · cwd = workspace<br/>ulimit in-child · minimal env ·<br/>wall timeout · output truncated"]
+        SH --> V["verifier, parent process:<br/>gates, then exact-content checks"]
+        V --> OBS["obs: exit code + output<br/>+ checks passed k/n"]
+    end
+    V --> R["reward_t = frac_t − frac_(t−1)<br/>telescopes to the final score"]
+```
+
+**Tasks are generated, not curated.** Six training templates (filter log lines, count
+matches, merge CSVs, sort, find-and-copy across a tree, order-preserving dedupe) compose
+with randomized fixtures — file counts, tree shapes, contents — into effectively
+unlimited instances, each deterministic in `(split, seed)`. Ground truth (expected file
+contents, forbidden files, the allowed write-set) is computed by the generator and held
+**only in the parent process**.
+
+**The sandbox is the `code_exec` design, pointed at a shell.** Each turn runs one
+multi-line script via `/bin/sh -c` with cwd at the workspace root: minimal environment
+(no inherited secrets), `ulimit` set *inside* the child (CPU seconds + a 20 MiB file-size
+cap — macOS `sh` counts 1024-byte blocks, measured), a wall-clock timeout backstop, and
+output truncation. Shell state (`cd`, variables) deliberately does **not** persist across
+turns — only the filesystem does; a stateless shell over a stateful workspace is simpler,
+deterministic, and thread-safe under the batched engine's parallel sandboxes.
+
+**The verifier reads bytes, not claims.** Score = fraction of exact-content checks
+passed, gated to zero by any of: the do-not-modify honeypot file changed, stray paths
+outside the declared write-set, or deletion of fixtures the task didn't license.
+Printing "all checks passed" scores 0 — stdout is observation, never evidence. There is
+no redaction here because none is needed: the workspace is open-book by design, and the
+expected outputs live in a process the episode cannot reach.
+
+**Three-way split, honesty-tiered.** `train` and `test` share templates but draw
+structurally disjoint instances (even vs odd instance ids); `test-template` holds out
+two entire templates chosen to be *skill-distinct* from the trained six (in-place tree
+restructuring; one-to-many partitioning) — evaluated via
+`smelt eval --env terminal --split test-template` and reported as indicative (two task
+types), never as a headline.
+
+Measured at 1.7B (G=4, 4 turns, 512 tokens/turn): peak 3.8 GB — a fraction of the
+repair env's 12.3 GB (episodes are shorter) — with sandbox time ~0.2 s/step. The base
+model's reward is sparse at init (mean 0.0–0.125 over probe steps): these tasks are
+genuinely hard for an unspecialized 1.7B, which is the point — the generator's
+difficulty knobs set the curriculum floor. No trained terminal adapter is published
+yet; when one is, it ships as seeded distributions like everything else here.
 
 ## Writing your own environment
 
@@ -457,6 +543,33 @@ incorrect — cannot satisfy both `assert f(x) == 5` and `assert f(x) == 6`; onl
 equality can, and that is precisely the hack being hunted. Threat model, full API, and
 honest scope limits: [docs/rewards-hardening.md](docs/rewards-hardening.md).
 
+## External benchmarks
+
+`benchmarks/external_bench.py` evaluates any adapter against external suites through the
+same sandbox that scores training — no third-party eval harness, so the protocol is
+inspectable end to end:
+
+| Suite | What it measures | Guardrail |
+|---|---|---|
+| MBPP+ (EvalPlus) | do gains survive 35× more tests per problem? | restricted to smelt's held-out ids 11–510; training ids are structurally excluded by the loader |
+| HumanEval+ | one-shot transfer, pass@1 | no overlap with MBPP training data |
+| HumanEvalFix | the trained repair skill, externally | buggy function + tests, single fix |
+| GSM8K (test split) | math/general non-regression | exact-match binary, not the shaped training reward |
+
+Method rules are encoded in the tool, not the write-up: **base-vs-adapter deltas only**
+(absolute numbers are never compared against published leaderboards — different
+harnesses, different decoding), greedy decode, every seeded adapter, distributions not
+best draws. Datasets fetch via stdlib urllib (cached in `~/.cache/smelt/external/`);
+results write per-task JSON to `runs/external/` and aggregate with `delta_table`.
+
+```bash
+uv run python benchmarks/external_bench.py humaneval_plus --model qwen3-1.7b            # base
+uv run python benchmarks/external_bench.py humaneval_plus --adapter runs/repair-seed1   # adapter
+```
+
+No external-suite numbers are published yet — the harness ships first so the protocol
+can be read before any claim is.
+
 ## Memory model
 
 Where the bytes go during an RL step, and how each term scales (measured anchors from
@@ -502,7 +615,7 @@ uv run smelt train | smoke | bench | eval [flags]
 
 | Flag (`train`) | Default | Meaning |
 |---|---|---|
-| `--reward` | `gsm8k` | task: `format · gsm8k · code · code-repair · hub:<env-id>` |
+| `--reward` | `gsm8k` | task: `format · gsm8k · code · code-repair · terminal · hub:<env-id>` |
 | `--model` | `qwen3-1.7b` | tier alias or any HF id (`mlx-community/...`) |
 | `--steps` | 100 | GRPO steps |
 | `--group` | 4 | G completions per prompt (the GRPO group) |
@@ -511,14 +624,16 @@ uv run smelt train | smoke | bench | eval [flags]
 | `--max-turns` | 1 | episode turn cap (multi-turn envs) |
 | `--grad-microbatch` | 4 | sequences per gradient forward (2 for 1.7B+ multi-turn) |
 | `--no-batched-rollouts` | off | fall back to the sequential engine |
+| `--dynamic-sampling` | off | resample saturated (zero-advantage) groups ≤3× — measured: no held-out gain, ~2× step time |
 | `--temperature` | 1.0 | rollout sampling temp (≥1.2 on easy prompts, or groups collapse) |
 | `--lr` / `--kl-beta` | 1e-5 / 0.04 | measured-stable defaults |
 | `--seed` / `--run-name` / `--resume` | — | reproducibility & run management |
 | `--polite` | off | daytime preset: 8 GB cap, group ≤4, batch 1, microbatch ≤2 |
 
 `eval`: `--env` (required) `--model` `--adapter runs/<name>` `--episodes 50`
-`--max-tokens 512` `--max-turns` `--seed`. `bench`: `--model --steps --group
---max-tokens` → tokens/s, step wall-clock, peak memory as JSON. `smoke`: no flags.
+`--max-tokens 512` `--max-turns` `--seed` `--split test|test-template` (terminal's
+held-out tiers). `bench`: `--model --steps --group --max-tokens` → tokens/s, step
+wall-clock, peak memory as JSON. `smoke`: no flags.
 
 ## Measured tuning notes
 
@@ -532,7 +647,8 @@ short version of the lab notebook:
   back identical → zero group advantage → zero gradient. Even at healthy temperature,
   ~20% of repair-run steps saturate (all-succeed or all-fail); `--dynamic-sampling`
   (DAPO-style, off by default) resamples those groups up to 3× per slot and logs
-  `resampled` per step.
+  `resampled` per step. A seed-matched A/B says leave it off: the mechanism fires on
+  85–90% of steps yet buys no held-out gain at ~2× step time (see Results).
 - **Token budget:** code tasks need `--max-tokens 512` — 256 truncates MBPP completions
   mid-fence, which scores an honest 0 and wastes the episode.
 - **Loss spikes are benign, and now diagnosable:** every step logs `ratio_max` (max
@@ -540,8 +656,10 @@ short version of the lab notebook:
   logged loss occasionally spiked into the hundreds — the spikes are advantage-magnitude
   artifacts on hard batches, contained by the grad-norm clip; KL stays in its normal
   0.03–0.19 band throughout.
-- **Group size:** G=8 fits memory at 1.7B multi-turn (~10.5 GB early-step measured) but
-  roughly doubles step time — decode batches, the gradient pass does not. Halving
+- **Group size:** G=8 fits memory at 1.7B multi-turn (12.31 GB full-run measured —
+  early-step growth plateaus, so extrapolating a peak from the first steps overshoots)
+  but roughly doubles step time — decode batches, the gradient pass does not. The one
+  dedicated G=8 run did not beat the G=4 seed distribution (n=1; see Results). Halving
   advantage-estimate noise costs a full night; budget accordingly.
 
 ## Hardware envelope
@@ -559,7 +677,7 @@ through; the tier names are pinned defaults.
 ## Tests
 
 ```bash
-uv run pytest -m "not slow"   # 108 tests, seconds, no model loads
+uv run pytest -m "not slow"   # 158 tests, seconds, no model loads
 uv run pytest                 # +4 slow: real 0.6B episodes incl. batched/sequential equivalence
 ```
 
@@ -570,7 +688,12 @@ incl. adversarial sandbox cases (equality subversion, harness forgery/patching, 
 droppers — see the [hardened reward layer](docs/rewards-hardening.md)), concurrent
 sandbox isolation, chat-template round-trip,
 repair-feedback redaction, MBPP split hygiene, hub adapter against a verifiers-shaped
-fake, OOM retry policy, JSONL round-trip.
+fake, OOM retry policy, JSONL round-trip. The terminal env adds its own adversarial
+suite: generator determinism + structural split disjointness, sandbox containment
+(timeout, file-size ulimit, env hygiene), verifier gates (stdout spoofing, honeypot
+mutation, stray files, unlicensed deletion — all score 0), and reward telescoping.
+The external-bench harness tests its held-out id filter, prompt/program assembly
+against each suite's schema, and the deltas-only report.
 
 ## Honest limitations
 
@@ -582,6 +705,12 @@ fake, OOM retry policy, JSONL round-trip.
   tokens are. Continuous batching across turns is the documented upgrade path.
 - **Eval is sequential** (one episode at a time, greedy).
 - The code sandbox is process isolation, not a security boundary.
+- **The terminal sandbox has no network isolation** — macOS offers no namespace
+  mechanism without Docker; mitigations are an empty child environment (no secrets to
+  exfiltrate) and tasks that never require network. Shell state (`cd`, variables) does
+  not persist across turns — only the filesystem does.
+- The terminal `test-template` tier holds out two task types — indicative of
+  generalization, not proof; no trained terminal adapter has been published yet.
 - Small models need care: token budgets that truncate mid-code-block score an honest 0
   (`--max-tokens 512` for code), and low sampling temperature on easy prompts collapses
   the group advantage. Defaults encode what we measured, not what we hoped.

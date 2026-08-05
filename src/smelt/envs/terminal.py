@@ -1,6 +1,6 @@
 """Procedurally generated terminal tasks (M5, TMax-mini): fixtures + templates ->
 sandboxed /bin/sh episodes verified on workspace end-state. Ground truth lives in the
-parent process only. Spec: docs/superpowers/specs/2026-08-04-terminal-rl-design.md."""
+parent process only."""
 
 import os
 import random

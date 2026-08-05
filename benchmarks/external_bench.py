@@ -1,8 +1,7 @@
 """External-benchmark leg (M5 Phase 2): MBPP+/HumanEval+/HumanEvalFix/GSM8K deltas.
 
 Base-vs-adapter DELTAS only, greedy decode, all seeded adapters. Datasets cached to
-~/.cache/smelt/external/ via the HF datasets-server rows API (stdlib only).
-Plan: docs/superpowers/plans/2026-08-04-external-bench-leg.md."""
+~/.cache/smelt/external/ via the HF datasets-server rows API (stdlib only)."""
 
 import json
 import urllib.request
