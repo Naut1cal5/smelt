@@ -12,7 +12,7 @@ def _add_train_flags(p):
         "--reward",
         dest="task",
         default="gsm8k",
-        help="format | gsm8k | code | code-repair | hub:<env-id>",
+        help="format | gsm8k | code | code-repair | terminal | hub:<env-id>",
     )
     p.add_argument("--steps", type=int, default=100)
     p.add_argument("--group", type=int, default=4)
@@ -158,7 +158,7 @@ def run_eval(args) -> int:
         adapter = Path(args.adapter) / "adapter.safetensors"
         model.update(tree_unflatten(list(mx.load(str(adapter)).items())))
     engine = RolloutEngine(model, tokenizer, max_tokens=args.max_tokens, temperature=0.0)
-    env = get_env(args.env, split="test")
+    env = get_env(args.env, split=args.split)
     rewards, turns = [], []
     for i in range(args.episodes):
         # same episode-seed formula as the M1 as_examples bridge, so evals stay
@@ -203,6 +203,7 @@ def main(argv=None) -> int:
     e.add_argument("--max-tokens", type=int, default=512)
     e.add_argument("--max-turns", type=int, default=1, help="episode turn cap (multi-turn envs)")
     e.add_argument("--seed", type=int, default=0)
+    e.add_argument("--split", default="test", help="test | test-template (terminal)")
     args = p.parse_args(argv)
     if args.cmd == "train":
         from smelt.trainer import train
